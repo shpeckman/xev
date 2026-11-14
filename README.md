@@ -189,6 +189,9 @@ crystal run --release bench/udp_pummel.cr -- auto 1000000
 ```
 
 `async_pummel` and `async` also take a thread count before the count.
+`million_timers` spreads its deadlines over *count* / 1000 milliseconds, as
+libxev does, so its total is at least that long; its `behind schedule` line
+shows how late the last timer fired.
 
 ## Caveats
 

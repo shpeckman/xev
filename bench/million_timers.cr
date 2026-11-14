@@ -1,6 +1,10 @@
 # Arms many timers with staggered deadlines and measures dispatch.
 #
 #     crystal run --release bench/million_timers.cr -- [auto|io_uring|epoll] [count]
+#
+# As in libxev, every 1000 timers fire 1 ms later than the previous 1000, so
+# dispatch cannot finish before the last deadline. "behind schedule" is how
+# long after that deadline the last callback ran.
 require "../src/xev"
 
 kind = Xev::BackendKind.parse(ARGV[0]? || "auto")
@@ -11,6 +15,9 @@ completions = Array.new(count) { Xev::Completion.new }
 fired = 0
 callback = Xev::Callback.new { fired += 1; nil }
 
+# Deadlines count from the loop's cached time; refresh it so the time spent
+# allocating the completions does not move them into the past.
+loop.update_now
 before_all = Time.instant
 timeout = 1
 completions.each_with_index do |c, i|
@@ -27,3 +34,4 @@ puts "#{loop.backend}: #{count} timers"
 puts "%.2f seconds total" % (after_run - before_all).total_seconds
 puts "%.2f seconds init" % (before_run - before_all).total_seconds
 puts "%.2f seconds dispatch" % (after_run - before_run).total_seconds
+puts "%.3f seconds behind schedule" % ((after_run - before_all) - timeout.milliseconds).total_seconds
