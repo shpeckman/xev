@@ -9,6 +9,8 @@ module Xev
   # end
   # ```
   class UDP
+    include Ops
+
     getter fd : Int32
 
     # Creates a socket for the family of *address*.
@@ -43,18 +45,12 @@ module Xev
 
     # Receives one datagram into *buffer*; `Completion#address` returns the
     # sender.
-    def read(loop : Loop, c : Completion, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
-      loop.recvmsg(c, @fd, buffer, &block)
-    end
+    fd_op read, to: recvmsg, having: buffer
 
     # Sends *buffer* as one datagram to *address*.
-    def write(loop : Loop, c : Completion, buffer : Bytes, address : ::Socket::IPAddress, &block : Loop, Completion, Result -> Action?) : Nil
-      loop.sendmsg(c, @fd, buffer, address, &block)
-    end
+    fd_op write, to: sendmsg, having: buffer
 
     # Closes the socket.
-    def close(loop : Loop, c : Completion, &block : Loop, Completion, Result -> Action?) : Nil
-      loop.close(c, @fd, &block)
-    end
+    fd_op close
   end
 end

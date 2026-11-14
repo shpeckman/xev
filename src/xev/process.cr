@@ -11,6 +11,8 @@ module Xev
   # watcher.wait(loop, c) { |_, _, status| p status }
   # ```
   class Process
+    include Ops
+
     @fd : Int32
     @process : ::Process?
 

@@ -15,6 +15,8 @@ module Xev
   # runner.close
   # ```
   class Runner
+    include Ops
+
     @loop : Loop
     @async = Async.new
     @wake = Completion.new
@@ -62,35 +64,23 @@ module Xev
       @context.wait
     end
 
-    # Waits for *fd* to be readable into *buffer*; see `Loop#read`.
-    def read(fd : Int32, buffer : Bytes) : Result
-      await { |l, c, cb| l.read(c, fd, buffer, &cb) }
-    end
+    # Reads from *fd* into *buffer*; see `Loop#read`.
+    await_op read
 
-    # :ditto:
-    def pread(fd : Int32, buffer : Bytes, offset : Int64) : Result
-      await { |l, c, cb| l.pread(c, fd, buffer, offset, &cb) }
-    end
+    # Reads from *fd* at *offset* into *buffer*; see `Loop#pread`.
+    await_op pread
 
     # Writes *buffer* to *fd*; see `Loop#write`.
-    def write(fd : Int32, buffer : Bytes) : Result
-      await { |l, c, cb| l.write(c, fd, buffer, &cb) }
-    end
+    await_op write
 
-    # :ditto:
-    def pwrite(fd : Int32, buffer : Bytes, offset : Int64) : Result
-      await { |l, c, cb| l.pwrite(c, fd, buffer, offset, &cb) }
-    end
+    # Writes *buffer* to *fd* at *offset*; see `Loop#pwrite`.
+    await_op pwrite
 
     # Receives into *buffer* from socket *fd*; see `Loop#recv`.
-    def recv(fd : Int32, buffer : Bytes, flags : Int32 = 0) : Result
-      await { |l, c, cb| l.recv(c, fd, buffer, flags, &cb) }
-    end
+    await_op recv
 
     # Sends *buffer* on socket *fd*; see `Loop#send`.
-    def send(fd : Int32, buffer : Bytes, flags : Int32 = 0) : Result
-      await { |l, c, cb| l.send(c, fd, buffer, flags, &cb) }
-    end
+    await_op send
 
     # Receives a datagram into *buffer* and returns the result with the
     # sender's address; see `Loop#recvmsg`.
@@ -106,50 +96,32 @@ module Xev
     end
 
     # Receives with the caller-owned *message*; see `Loop#recvmsg`.
-    def recvmsg(fd : Int32, message : LibC::Msghdr*, flags : Int32 = 0) : Result
-      await { |l, c, cb| l.recvmsg(c, fd, message, flags, &cb) }
-    end
+    await_op recvmsg, having: message
 
     # Sends *buffer* to *address*; see `Loop#sendmsg`.
-    def sendmsg(fd : Int32, buffer : Bytes, address : ::Socket::Address, flags : Int32 = 0) : Result
-      await { |l, c, cb| l.sendmsg(c, fd, buffer, address, flags, &cb) }
-    end
+    await_op sendmsg, having: buffer
 
     # Sends the caller-owned *message*; see `Loop#sendmsg`.
-    def sendmsg(fd : Int32, message : LibC::Msghdr*, flags : Int32 = 0) : Result
-      await { |l, c, cb| l.sendmsg(c, fd, message, flags, &cb) }
-    end
+    await_op sendmsg, having: message
 
     # Accepts a connection on *fd*; the result's value is the new socket.
-    def accept(fd : Int32) : Result
-      await { |l, c, cb| l.accept(c, fd, &cb) }
-    end
+    await_op accept
 
     # Connects socket *fd* to *address*; see `Loop#connect`.
-    def connect(fd : Int32, address : ::Socket::Address) : Result
-      await { |l, c, cb| l.connect(c, fd, address, &cb) }
-    end
+    await_op connect
 
     # Closes *fd*; see `Loop#close`.
-    def close(fd : Int32) : Result
-      await { |l, c, cb| l.close(c, fd, &cb) }
-    end
+    await_op close
 
     # Shuts down socket *fd*; see `Loop#shutdown`.
-    def shutdown(fd : Int32, how : Shutdown = :both) : Result
-      await { |l, c, cb| l.shutdown(c, fd, how, &cb) }
-    end
+    await_op shutdown
 
     # Waits until *fd* is ready for *events*; see `Loop#poll`.
-    def poll(fd : Int32, events : PollEvents = :in) : Result
-      await { |l, c, cb| l.poll(c, fd, events, &cb) }
-    end
+    await_op poll
 
     # Waits *after*; the result's `Result#trigger` tells expiry from
     # cancellation by `#close`.
-    def timer(after : Time::Span) : Result
-      await { |l, c, cb| l.timer(c, after, &cb) }
-    end
+    await_op timer
 
     # Hands *op* to the loop thread and suspends until its callback runs.
     private def await(&op : Loop, Completion, Callback ->) : Result

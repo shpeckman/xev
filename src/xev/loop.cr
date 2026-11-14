@@ -28,6 +28,8 @@ module Xev
   #
   # A loop is not thread-safe; use `Async` to wake it from other threads.
   class Loop
+    include Ops
+
     # Returns the backend chosen at construction.
     getter backend : BackendKind
 

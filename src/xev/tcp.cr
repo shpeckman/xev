@@ -10,6 +10,8 @@ module Xev
   # end
   # ```
   class TCP
+    include Ops
+
     getter fd : Int32
 
     # Creates a socket for the family of *address*.
@@ -56,19 +58,13 @@ module Xev
     end
 
     # Connects to *address*.
-    def connect(loop : Loop, c : Completion, address : ::Socket::IPAddress, &block : Loop, Completion, Result -> Action?) : Nil
-      loop.connect(c, @fd, address, &block)
-    end
+    fd_op connect
 
     # Reads into *buffer*; `Result#eof?` reports a closed peer.
-    def read(loop : Loop, c : Completion, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
-      loop.recv(c, @fd, buffer, &block)
-    end
+    fd_op read, to: recv
 
     # Writes *buffer*; `Result#value` may be shorter than the buffer.
-    def write(loop : Loop, c : Completion, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
-      loop.send(c, @fd, buffer, &block)
-    end
+    fd_op write, to: send
 
     # Appends *buffer* to *queue*; *block* runs once all of it was sent.
     # See `WriteQueue`.
@@ -78,18 +74,12 @@ module Xev
 
     # Waits until the socket reports *events*; `Result#value` holds the
     # `PollEvents` that fired.
-    def poll(loop : Loop, c : Completion, events : PollEvents = :in, &block : Loop, Completion, Result -> Action?) : Nil
-      loop.poll(c, @fd, events, &block)
-    end
+    fd_op poll
 
     # Shuts down *how* of the connection.
-    def shutdown(loop : Loop, c : Completion, how : Shutdown = :write, &block : Loop, Completion, Result -> Action?) : Nil
-      loop.shutdown(c, @fd, how, &block)
-    end
+    fd_op shutdown, how: :write
 
     # Closes the socket.
-    def close(loop : Loop, c : Completion, &block : Loop, Completion, Result -> Action?) : Nil
-      loop.close(c, @fd, &block)
-    end
+    fd_op close
   end
 end

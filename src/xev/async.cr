@@ -11,6 +11,8 @@ module Xev
   # spawn { async.notify }
   # ```
   class Async
+    include Ops
+
     @fd : Int32
     @counter = Bytes.new(8)
 

@@ -58,6 +58,16 @@ Operations, each taking a `Completion` and a block:
 until the kernel or the thread pool lets go of it, so reuse it once
 `Completion#state` is `State::Dead`.
 
+Every loop and watcher operation that takes a completion *c* also has an
+overload without it: that one allocates the completion and returns it, so
+you can still cancel or reuse it. Pass your own completions on hot paths to
+avoid the allocation; `timer_reset` and `cancel` always take them.
+
+```crystal
+c = loop.timer(1.second) { puts "tick"; Xev::Action::Rearm }
+loop.cancel(c, Xev::Completion.new) { }
+```
+
 `recvmsg` and `sendmsg` take either one buffer (plus the destination address
 for `sendmsg`) or a pointer to your own `LibC::Msghdr` with several buffers,
 an address and control messages. The `msghdr` must stay valid until the
@@ -110,7 +120,7 @@ alive until the timer fires. `cancel(target, c)` finishes *target* with
 
 | Type           | Operations                                                                                                                                    |
 |----------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
-| `Xev::TCP`     | `.new(address)`, `#bind`, `#listen`, `#local_address`, `#accept` (yields `TCP | Error`), `#connect`, `#read`, `#write`, `#queue_write`, `#poll`, `#shutdown`, `#close` |
+| `Xev::TCP`     | `.new(address)`, `#bind`, `#listen`, `#local_address`, `#accept` (yields `TCP | Error`), `#connect`, `#read` and `#write` (optional recv/send *flags*), `#queue_write`, `#poll`, `#shutdown`, `#close` |
 | `Xev::UDP`     | `.new(address)`, `#bind`, `#local_address`, `#read` (sender in `Completion#address`), `#write(…, address)`, `#close`                          |
 | `Xev::File`    | `.new(io)`, `.new(fd)`, `#read`, `#pread`, `#write`, `#pwrite`, `#queue_write`, `#queue_pwrite`, `#poll`, `#close` |
 | `Xev::Async`   | `#notify` from any thread, `#wait` on the loop thread, `#close`                                                                               |
@@ -120,7 +130,7 @@ alive until the timer fires. `cancel(target, c)` finishes *target* with
 server = Xev::TCP.new(Socket::IPAddress.new("127.0.0.1", 3131))
 server.bind(Socket::IPAddress.new("127.0.0.1", 3131))
 server.listen
-server.accept(loop, Xev::Completion.new) do |loop, c, client|
+server.accept(loop) do |loop, c, client|
   puts "client #{c.address}" if client.is_a?(Xev::TCP)
   Xev::Action::Rearm
 end
@@ -138,8 +148,8 @@ in submission order, with `Result#value` returning the buffer size.
 
 ```crystal
 queue = Xev::WriteQueue.new
-tcp.queue_write(loop, queue, Xev::Completion.new, header) { nil }
-tcp.queue_write(loop, queue, Xev::Completion.new, body) { |_, _, r| puts r.value; nil }
+tcp.queue_write(loop, queue, header) { }
+tcp.queue_write(loop, queue, body) { |_, _, r| puts r.value }
 ```
 
 Use one `WriteQueue` per fd. `#size` and `#empty?` report writes not yet
