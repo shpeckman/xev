@@ -61,6 +61,8 @@ module Xev
           next
         end
         c = Pointer(Void).new(data).as(Completion)
+        # `Loop#delete` from an earlier callback in this batch.
+        next unless c.state.active?
         res = c.op.poll? ? @events[i].events.to_i32! : c.perform
         next if res == -Errno::EAGAIN.value || res == -Errno::EINTR.value
         # The callback may reuse or free *c*, so capture its registration
@@ -159,6 +161,16 @@ module Xev
       else
         LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_DEL, c.fd, nil)
       end
+    end
+
+    def delete(c : Completion) : Bool
+      return false if c.pooled
+      if c.op.timer?
+        @timers.remove(c)
+      elsif !c.op.cancel?
+        unregister(c)
+      end
+      true
     end
 
     # Stops *target* and returns the cancel operation's result.

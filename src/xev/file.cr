@@ -52,6 +52,12 @@ module Xev
       queue.push(loop, c, Op::Pwrite, @fd, buffer, offset, block)
     end
 
+    # Waits until the descriptor reports *events*; `Result#value` holds the
+    # `PollEvents` that fired. A regular file is always ready.
+    def poll(loop : Loop, c : Completion, events : PollEvents = :in, &block : Loop, Completion, Result -> Action?) : Nil
+      loop.poll(c, @fd, events, &block)
+    end
+
     # Closes the descriptor.
     def close(loop : Loop, c : Completion, &block : Loop, Completion, Result -> Action?) : Nil
       loop.close(c, @fd, &block)

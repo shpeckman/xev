@@ -253,6 +253,25 @@ module Xev
       add(c)
     end
 
+    # Stops *c* without running its callback; does nothing when *c* is dead.
+    #
+    # *c* may stay active until the kernel or the thread pool lets go of it;
+    # reuse it once `Completion#state` is `State::Dead`.
+    def delete(c : Completion) : Nil
+      return if c.state.dead?
+      c.reset = nil
+      if c.state.adding? || @impl.delete(c)
+        c.state = State::Dead
+        @active -= 1
+        @live.remove(c)
+      else
+        c.callback = IGNORE
+        cancel = Completion.new.prepare(Op::Cancel, IGNORE)
+        cancel.target = c
+        add(cancel)
+      end
+    end
+
     # :nodoc:
     def cached_now : LibUring::KernelTimespec
       @now

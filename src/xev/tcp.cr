@@ -76,6 +76,12 @@ module Xev
       queue.push(loop, c, Op::Send, @fd, buffer, 0_i64, block)
     end
 
+    # Waits until the socket reports *events*; `Result#value` holds the
+    # `PollEvents` that fired.
+    def poll(loop : Loop, c : Completion, events : PollEvents = :in, &block : Loop, Completion, Result -> Action?) : Nil
+      loop.poll(c, @fd, events, &block)
+    end
+
     # Shuts down *how* of the connection.
     def shutdown(loop : Loop, c : Completion, how : Shutdown = :write, &block : Loop, Completion, Result -> Action?) : Nil
       loop.shutdown(c, @fd, how, &block)

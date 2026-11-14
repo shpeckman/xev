@@ -54,6 +54,9 @@ Operations, each taking a `Completion` and a block:
 `noop`, `read`, `pread`, `write`, `pwrite`, `recv`, `send`, `recvmsg`,
 `sendmsg`, `accept`, `connect`, `close`, `shutdown`, `poll`, `timer`,
 `timer_reset`, `cancel`, and `add` to resubmit a completion as is.
+`delete(c)` stops *c* without running its callback; *c* may stay active
+until the kernel or the thread pool lets go of it, so reuse it once
+`Completion#state` is `State::Dead`.
 
 `recvmsg` and `sendmsg` take either one buffer (plus the destination address
 for `sendmsg`) or a pointer to your own `LibC::Msghdr` with several buffers,
@@ -106,9 +109,9 @@ alive until the timer fires. `cancel(target, c)` finishes *target* with
 
 | Type           | Operations                                                                                                                                    |
 |----------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
-| `Xev::TCP`     | `.new(address)`, `#bind`, `#listen`, `#local_address`, `#accept` (yields `TCP | Error`), `#connect`, `#read`, `#write`, `#queue_write`, `#shutdown`, `#close` |
+| `Xev::TCP`     | `.new(address)`, `#bind`, `#listen`, `#local_address`, `#accept` (yields `TCP | Error`), `#connect`, `#read`, `#write`, `#queue_write`, `#poll`, `#shutdown`, `#close` |
 | `Xev::UDP`     | `.new(address)`, `#bind`, `#local_address`, `#read` (sender in `Completion#address`), `#write(…, address)`, `#close`                          |
-| `Xev::File`    | `.new(io)`, `.new(fd)`, `#read`, `#pread`, `#write`, `#pwrite`, `#queue_write`, `#queue_pwrite`, `#close` |
+| `Xev::File`    | `.new(io)`, `.new(fd)`, `#read`, `#pread`, `#write`, `#pwrite`, `#queue_write`, `#queue_pwrite`, `#poll`, `#close` |
 | `Xev::Async`   | `#notify` from any thread, `#wait` on the loop thread, `#close`                                                                               |
 | `Xev::Process` | `.new(pid)`, `#wait` (yields `::Process::Status | Error`), `#close`                                                                           |
 
@@ -176,7 +179,12 @@ Ports of libxev's benchmarks live in `bench/`; each takes the backend
 crystal run --release bench/million_timers.cr -- epoll 1000000
 crystal run --release bench/ping_pongs.cr -- io_uring 100000
 crystal run --release bench/async_pummel.cr -- auto 4 1000000
+crystal run --release bench/async.cr -- auto 4 1000000
+crystal run --release bench/ping_udp.cr -- auto 500000
+crystal run --release bench/udp_pummel.cr -- auto 1000000
 ```
+
+`async_pummel` and `async` also take a thread count before the count.
 
 ## Caveats
 

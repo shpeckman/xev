@@ -410,6 +410,72 @@ describe Xev::Loop do
       right.close
       loop.close
     end
+
+    it "deletes a queued completion without running its callback" do
+      loop = Xev::Loop.new(kind)
+      c = Xev::Completion.new
+      fired = false
+      loop.timer(c, 1.millisecond) { fired = true; nil }
+      loop.delete(c)
+      loop.run
+      fired.should be_false
+      c.state.dead?.should be_true
+      loop.close
+    end
+
+    it "deletes an active timer without running its callback" do
+      loop = Xev::Loop.new(kind)
+      c = Xev::Completion.new
+      fired = false
+      loop.timer(c, 50.milliseconds) { fired = true; nil }
+      loop.run(:no_wait)
+      c.state.active?.should be_true
+      loop.delete(c)
+      loop.run
+      fired.should be_false
+      c.state.dead?.should be_true
+      loop.close
+    end
+
+    it "deletes a pending read and reuses its completion" do
+      loop = Xev::Loop.new(kind)
+      reader, writer = IO.pipe
+      c = Xev::Completion.new
+      buffer = Bytes.new(8)
+      fired = false
+      loop.read(c, reader.fd, buffer) { fired = true; nil }
+      loop.run(:no_wait)
+      loop.delete(c)
+      loop.run
+      fired.should be_false
+      c.state.dead?.should be_true
+
+      read = 0
+      loop.read(c, reader.fd, buffer) { |_, _, r| read = r.value; nil }
+      writer.write("abc".to_slice)
+      loop.run
+      read.should eq 3
+      reader.close
+      writer.close
+      loop.close
+    end
+
+    it "deletes a completion from another callback in the same tick" do
+      loop = Xev::Loop.new(kind)
+      r1, w1 = IO.pipe
+      r2, w2 = IO.pipe
+      w1.write("a".to_slice)
+      w2.write("b".to_slice)
+      c1 = Xev::Completion.new
+      c2 = Xev::Completion.new
+      calls = 0
+      loop.read(c1, r1.fd, Bytes.new(1)) { |l| calls += 1; l.delete(c2); nil }
+      loop.read(c2, r2.fd, Bytes.new(1)) { |l| calls += 1; l.delete(c1); nil }
+      loop.run
+      calls.should eq 1
+      {r1, w1, r2, w2}.each(&.close)
+      loop.close
+    end
   end
 
   it "shares a thread pool between epoll loops" do

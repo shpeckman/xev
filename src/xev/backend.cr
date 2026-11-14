@@ -15,6 +15,12 @@ module Xev
       false
     end
 
+    # Stops active *c* at once without a result. Returns `false` when the
+    # backend needs a cancel round trip instead.
+    def delete(c : Completion) : Bool
+      false
+    end
+
     # Releases kernel resources.
     abstract def close : Nil
   end

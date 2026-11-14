@@ -2,6 +2,19 @@ require "./spec_helper"
 
 LOCALHOST = Socket::IPAddress.new("127.0.0.1", 0)
 
+lib LibPty
+  fun openpty(parent : LibC::Int*, child : LibC::Int*, name : LibC::Char*, termios : Void*, winsize : Void*) : LibC::Int
+end
+
+def open_pty : {Xev::File, Xev::File}
+  parent = child = 0
+  LibPty.openpty(pointerof(parent), pointerof(child), nil, nil, nil).should eq 0
+  {parent, child}.each do |fd|
+    LibC.fcntl(fd, LibC::F_SETFL, LibC.fcntl(fd, LibC::F_GETFL) | LibC::O_NONBLOCK)
+  end
+  {Xev::File.new(parent), Xev::File.new(child)}
+end
+
 describe "watchers" do
   each_backend do |kind|
     it "wakes on Async#notify from another thread" do
@@ -203,6 +216,97 @@ describe "watchers" do
       loop.run
       status.should eq Process::Status[4]
       watcher.close
+      loop.close
+    end
+
+    it "polls a TCP socket for writability" do
+      loop = Xev::Loop.new(kind)
+      server = Xev::TCP.new(LOCALHOST)
+      server.bind(LOCALHOST)
+      server.listen
+      address = server.local_address
+      client = Xev::TCP.new(address)
+      peer = nil
+      events = nil
+      server.accept(loop, Xev::Completion.new) { |_, _, conn| peer = conn.as(Xev::TCP); nil }
+      client.connect(loop, Xev::Completion.new, address) do |l, c, r|
+        r.value
+        client.poll(l, c, :out) { |_, _, pr| events = Xev::PollEvents.new(pr.value); nil }
+        nil
+      end
+      loop.run
+      events.not_nil!.out?.should be_true
+      {client.fd, server.fd, peer.not_nil!.fd}.each { |fd| LibC.close(fd) }
+      loop.close
+    end
+
+    it "polls a pipe through the File watcher" do
+      loop = Xev::Loop.new(kind)
+      reader, writer = IO.pipe
+      events = nil
+      Xev::File.new(reader).poll(loop, Xev::Completion.new) do |_, _, r|
+        events = Xev::PollEvents.new(r.value)
+        nil
+      end
+      loop.run(:no_wait)
+      events.should be_nil
+      writer.write("x".to_slice)
+      loop.run
+      events.not_nil!.in?.should be_true
+      reader.close
+      writer.close
+      loop.close
+    end
+
+    it "reads on the pty parent what the child writes" do
+      loop = Xev::Loop.new(kind)
+      parent, child = open_pty
+      buffer = Bytes.new(128)
+      read = nil
+      parent.read(loop, Xev::Completion.new, buffer) { |_, _, r| read = String.new(buffer[0, r.value]); nil }
+      loop.run(:no_wait)
+      read.should be_nil
+      child.write(loop, Xev::Completion.new, "hello, world!".to_slice) { |_, _, r| r.value; nil }
+      loop.run
+      read.should eq "hello, world!"
+      LibC.close(parent.fd)
+      LibC.close(child.fd)
+      loop.close
+    end
+
+    it "reads on the pty child what the parent writes" do
+      loop = Xev::Loop.new(kind)
+      parent, child = open_pty
+      buffer = Bytes.new(128)
+      read = nil
+      child.read(loop, Xev::Completion.new, buffer) { |_, _, r| read = String.new(buffer[0, r.value]); nil }
+      loop.run(:no_wait)
+      read.should be_nil
+      parent.write(loop, Xev::Completion.new, "hello, world!\n".to_slice) { |_, _, r| r.value; nil }
+      loop.run
+      read.should eq "hello, world!\n"
+      LibC.close(parent.fd)
+      LibC.close(child.fd)
+      loop.close
+    end
+
+    it "queues writes to a pty in order" do
+      loop = Xev::Loop.new(kind)
+      parent, child = open_pty
+      buffer = Bytes.new(128)
+      read = nil
+      child.read(loop, Xev::Completion.new, buffer) { |_, _, r| read = String.new(buffer[0, r.value]); nil }
+      loop.run(:no_wait)
+      read.should be_nil
+      queue = Xev::WriteQueue.new
+      order = [] of Int32
+      parent.queue_write(loop, queue, Xev::Completion.new, "hello, ".to_slice) { |_, _, r| r.value; order << 1; nil }
+      parent.queue_write(loop, queue, Xev::Completion.new, "world!\n".to_slice) { |_, _, r| r.value; order << 2; nil }
+      loop.run
+      read.should eq "hello, world!\n"
+      order.should eq [1, 2]
+      LibC.close(parent.fd)
+      LibC.close(child.fd)
       loop.close
     end
   end
