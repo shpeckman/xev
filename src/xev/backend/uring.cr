@@ -181,7 +181,7 @@ module Xev
       in .noop?
         s.opcode = LibUring::OP_NOP
       in .accept?
-        c.addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage))
+        c.expect_address
         s.opcode = LibUring::OP_ACCEPT
         s.addr = c.addr_ptr.address
         s.off = c.addrlen_ptr.address

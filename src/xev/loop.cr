@@ -246,8 +246,10 @@ module Xev
     # when it is not running.
     #
     # *c_cancel* is a dead completion the loop may use to stop the old
-    # deadline; keep it alive until *c* fires.
+    # deadline; keep it alive until *c* fires. Raises `ArgumentError` when
+    # *c* is running another operation.
     def timer_reset(c : Completion, c_cancel : Completion, after : Time::Span, &block : Loop, Completion, Result -> Action?) : Nil
+      raise ArgumentError.new("completion is not a timer") unless c.state.dead? || c.op.timer?
       case c.state
       in .dead?
         timer(c, after, &block)
@@ -282,7 +284,7 @@ module Xev
     # reuse it once `Completion#state` is `State::Dead`.
     def delete(c : Completion) : Nil
       return if c.state.dead?
-      c.reset = nil
+      c.reset = nil if c.op.timer?
       if c.state.adding? || @impl.delete(c)
         c.state = State::Dead
         @active -= 1

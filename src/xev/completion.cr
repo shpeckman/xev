@@ -179,63 +179,124 @@ module Xev
     getter op : Op = Op::Noop
     getter state : State = State::Dead
 
+    # Typed declarations are laid out in order: small fields first, the
+    # per-operation union last.
+    @queued : Bool = false
+    @pooled : Bool = false
     @fd : Int32 = -1
-    @buffer : Bytes = Bytes.empty
-    @offset : Int64 = 0
     @flags : Int32 = 0
-    @addr = LibC::SockaddrStorage.new
-    @addrlen : LibC::SocklenT = 0
-    @iov = LibC::Iovec.new
-    @msg = LibC::Msghdr.new
-    @message : LibC::Msghdr* = Pointer(LibC::Msghdr).null
-    @deadline = LibUring::KernelTimespec.new
-    @reset : LibUring::KernelTimespec? = nil
-    @target : Completion? = nil
-    @callback : Callback = NOOP
     @dup_fd : Int32 = -1
-    @queued = false
     @task_result : Int32 = 0
-    @pooled = false
+    @offset : Int64 = 0
+    @buffer : Bytes = Bytes.empty
+    @callback : Callback = NOOP
 
-    # Intrusive links: run queue, live list and timer heap.
+    # Intrusive links: run queue and live list.
     @link : Completion? = nil
     @live_prev : Completion? = nil
     @live_next : Completion? = nil
-    @heap_child : Completion? = nil
-    @heap_sibling : Completion? = nil
-    @heap_prev : Completion? = nil
+
+    @data : LibXev::OpData = LibXev::OpData.new
 
     private NOOP = Callback.new { nil.as(Action?) }
 
     # Returns the peer address of an accepted, connected or datagram
-    # completion, or `nil` when the completion holds no address.
+    # completion, or `nil` when the completion holds no IP address.
     def address : ::Socket::IPAddress?
       return unless @op.accept? || @op.connect? || @op.recvmsg? || @op.sendmsg?
-      return unless @message.null?
-      family = @addr.ss_family
+      return if (@op.recvmsg? || @op.sendmsg?) && !message.null?
+      ptr = addr_ptr
+      family = ptr.value.sa_family
       return unless family == LibC::AF_INET || family == LibC::AF_INET6
-      ::Socket::IPAddress.from(pointerof(@addr).as(LibC::Sockaddr*), @addrlen)
+      ::Socket::IPAddress.from(ptr, addrlen)
     end
 
-    protected property fd, buffer, offset, flags, addrlen, deadline, reset,
-      target, callback, dup_fd, task_result, queued, pooled, message
-    protected property link, live_prev, live_next, heap_child, heap_sibling, heap_prev
+    protected property fd, buffer, offset, flags, callback, dup_fd, task_result, queued, pooled
+    protected property link, live_prev, live_next
     protected setter op, state
 
+    protected def addrlen : LibC::SocklenT
+      @data.sock.addrlen
+    end
+
+    protected def addrlen=(len : LibC::SocklenT) : LibC::SocklenT
+      @data.sock.addrlen = len
+    end
+
     protected def addr_ptr : LibC::Sockaddr*
-      pointerof(@addr).as(LibC::Sockaddr*)
+      name = @data.sock.name
+      name.null? ? pointerof(@data).as(LibC::Sockaddr*) : name
     end
 
     protected def addrlen_ptr : LibC::SocklenT*
-      pointerof(@addrlen)
+      field(offsetof(LibXev::SockData, @addrlen)).as(LibC::SocklenT*)
+    end
+
+    # Sets the address length to the inline capacity before the kernel
+    # writes a peer address.
+    protected def expect_address : Nil
+      @data.sock.addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrIn6))
+    end
+
+    protected def message : LibC::Msghdr*
+      @data.msg.message
+    end
+
+    protected def message=(message : LibC::Msghdr*) : LibC::Msghdr*
+      @data.msg.message = message
     end
 
     protected def msg_ptr : LibC::Msghdr*
-      @message.null? ? pointerof(@msg) : @message
+      message = @data.msg.message
+      message.null? ? field(offsetof(LibXev::MsgData, @msg)).as(LibC::Msghdr*) : message
+    end
+
+    protected def target : Completion?
+      ptr = @data.target
+      ptr.as(Completion) unless ptr.null?
+    end
+
+    protected def target=(c : Completion) : Completion
+      @data.target = c.as(Void*)
+      c
+    end
+
+    protected def deadline : LibUring::KernelTimespec
+      @data.timer.deadline
+    end
+
+    protected def deadline=(deadline : LibUring::KernelTimespec) : LibUring::KernelTimespec
+      @data.timer.deadline = deadline
     end
 
     protected def deadline_ptr : LibUring::KernelTimespec*
-      pointerof(@deadline)
+      field(offsetof(LibXev::TimerData, @deadline)).as(LibUring::KernelTimespec*)
+    end
+
+    protected def reset : LibUring::KernelTimespec?
+      @data.timer.reset if @data.timer.reset_pending
+    end
+
+    protected def reset=(reset : LibUring::KernelTimespec?) : LibUring::KernelTimespec?
+      @data.timer.reset_pending = !reset.nil?
+      @data.timer.reset = reset if reset
+      reset
+    end
+
+    {% for link in %w(heap_child heap_sibling heap_prev) %}
+      protected def {{link.id}} : Completion?
+        ptr = @data.timer.{{link.id}}
+        ptr.as(Completion) unless ptr.null?
+      end
+
+      protected def {{link.id}}=(c : Completion?) : Completion?
+        @data.timer.{{link.id}} = c ? c.as(Void*) : Pointer(Void).null
+        c
+      end
+    {% end %}
+
+    private def field(offset : Int) : Void*
+      (pointerof(@data).as(UInt8*) + offset).as(Void*)
     end
 
     # Resets the operation fields for a new submission.
@@ -248,35 +309,42 @@ module Xev
       @buffer = buffer
       @offset = offset
       @flags = flags
-      @target = nil
-      @reset = nil
       @dup_fd = -1
-      @message = Pointer(LibC::Msghdr).null
+      @data = LibXev::OpData.new
       self
     end
 
+    # Copies *address* inline, or keeps a pointer to it when it does not fit.
     protected def store_address(address : ::Socket::Address) : Nil
       size = address.size
-      LibIntrinsics.memcpy(addr_ptr.as(Void*), address.to_unsafe.as(Void*), size, false)
-      @addrlen = LibC::SocklenT.new(size)
+      ptr = address.to_unsafe
+      if size <= sizeof(LibC::SockaddrIn6)
+        LibIntrinsics.memcpy(pointerof(@data).as(Void*), ptr.as(Void*), size, false)
+      else
+        @data.sock.name = ptr
+      end
+      @data.sock.addrlen = LibC::SocklenT.new(size)
     end
 
-    # Builds the msghdr for `Recvmsg`/`Sendmsg` over `@buffer` and `@addr`.
+    # Builds the msghdr for `Recvmsg`/`Sendmsg` over `@buffer` and the
+    # inline address.
     protected def prepare_msg : Nil
-      return unless @message.null?
-      @addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage)) if @op.recvmsg?
-      @iov.iov_base = @buffer.to_unsafe.as(Void*)
-      @iov.iov_len = @buffer.size
-      @msg = LibC::Msghdr.new
-      @msg.msg_name = addr_ptr.as(Void*)
-      @msg.msg_namelen = @addrlen
-      @msg.msg_iov = pointerof(@iov)
-      @msg.msg_iovlen = 1
+      return unless message.null?
+      expect_address if @op.recvmsg?
+      iov = field(offsetof(LibXev::MsgData, @iov)).as(LibC::Iovec*)
+      iov.value.iov_base = @buffer.to_unsafe.as(Void*)
+      iov.value.iov_len = @buffer.size
+      msg = LibC::Msghdr.new
+      msg.msg_name = addr_ptr.as(Void*)
+      msg.msg_namelen = addrlen
+      msg.msg_iov = iov
+      msg.msg_iovlen = 1
+      @data.msg.msg = msg
     end
 
     # Copies the source address length written by `recvmsg` back.
     protected def finish_msg : Nil
-      @addrlen = @msg.msg_namelen if @op.recvmsg? && @message.null?
+      @data.sock.addrlen = @data.msg.msg.msg_namelen if @op.recvmsg? && message.null?
     end
 
     # Performs the operation synchronously with a blocking or ready fd and
@@ -286,7 +354,7 @@ module Xev
       fd = @dup_fd >= 0 ? @dup_fd : @fd
       ret = case @op
             when .accept?
-              @addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage))
+              expect_address
               LibC.accept4(fd, addr_ptr, addrlen_ptr, @flags).to_i64
             when .connect?
               error = 0

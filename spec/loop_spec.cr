@@ -529,6 +529,65 @@ describe Xev::Loop do
       file.close
       File.delete(path)
     end
+
+    it "connects to a UNIX address larger than the inline address" do
+      loop = Xev::Loop.new(kind)
+      path = File.tempname("xev", ".sock")
+      server = UNIXServer.new(path)
+      fd = LibC.socket(LibC::AF_UNIX, LibC::SOCK_STREAM | LibC::SOCK_NONBLOCK | LibC::SOCK_CLOEXEC, 0)
+      ok = false
+      loop.connect(Xev::Completion.new, fd, Socket::UNIXAddress.new(path)) do |_, _, r|
+        ok = r.ok?
+        nil
+      end
+      loop.run
+      ok.should be_true
+      LibC.close(fd)
+      server.close
+      loop.close
+    end
+
+    it "sends a datagram to a UNIX address" do
+      loop = Xev::Loop.new(kind)
+      path = File.tempname("xev", ".sock")
+      receiver = Socket.new(Socket::Family::UNIX, Socket::Type::DGRAM)
+      receiver.bind(Socket::UNIXAddress.new(path))
+      fd = LibC.socket(LibC::AF_UNIX, LibC::SOCK_DGRAM | LibC::SOCK_NONBLOCK | LibC::SOCK_CLOEXEC, 0)
+      sent = nil
+      loop.sendmsg(Xev::Completion.new, fd, "datagram".to_slice, Socket::UNIXAddress.new(path)) do |_, _, r|
+        sent = r.value
+        nil
+      end
+      buffer = Bytes.new(16)
+      received = ""
+      loop.recv(Xev::Completion.new, receiver.fd, buffer) do |_, _, r|
+        received = String.new(buffer[0, r.value])
+        nil
+      end
+      loop.run
+      sent.should eq 8
+      received.should eq "datagram"
+      LibC.close(fd)
+      receiver.close
+      File.delete(path)
+      loop.close
+    end
+
+    it "refuses to reset a completion that is not a timer" do
+      loop = Xev::Loop.new(kind)
+      reader, writer = IO.pipe
+      c = Xev::Completion.new
+      loop.read(c, reader.fd, Bytes.new(1)) { nil }
+      expect_raises(ArgumentError, "completion is not a timer") do
+        loop.timer_reset(c, Xev::Completion.new, 1.millisecond) { nil }
+      end
+      writer.write("x".to_slice)
+      loop.run
+      c.state.dead?.should be_true
+      reader.close
+      writer.close
+      loop.close
+    end
   end
 
   it "reports io_uring and epoll availability" do
@@ -553,6 +612,10 @@ describe Xev::Loop do
     loops.each(&.close)
     file.close
     File.delete(path)
+  end
+
+  it "keeps a completion within 208 bytes" do
+    instance_sizeof(Xev::Completion).should be <= 208
   end
 
   it "rejects a non-positive thread pool size" do

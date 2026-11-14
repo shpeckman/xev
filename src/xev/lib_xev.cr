@@ -23,6 +23,44 @@ lib LibXev
     __pad1 : StaticArray(Int32, 25)
   end
 
+  # Per-operation fields of a `Xev::Completion`; its operation picks the
+  # member. Pointers stored here stay GC-reachable because the collector
+  # scans completions conservatively.
+
+  # Socket address of `Accept`, `Connect`, `Recvmsg` and `Sendmsg`. *name*
+  # points to a caller address too large for *addr*, else it is null.
+  struct SockData
+    addr : LibC::SockaddrIn6
+    addrlen : LibC::SocklenT
+    name : LibC::Sockaddr*
+  end
+
+  # `Recvmsg`/`Sendmsg`: the msghdr built over the buffer, or the
+  # caller-owned *message* when not null.
+  struct MsgData
+    sock : SockData
+    iov : LibC::Iovec
+    msg : LibC::Msghdr
+    message : LibC::Msghdr*
+  end
+
+  # `Timer`: absolute deadline, pending reset and timer heap links.
+  struct TimerData
+    deadline : LibUring::KernelTimespec
+    reset : LibUring::KernelTimespec
+    reset_pending : Bool
+    heap_child : Void*
+    heap_sibling : Void*
+    heap_prev : Void*
+  end
+
+  union OpData
+    sock : SockData
+    msg : MsgData
+    timer : TimerData
+    target : Void*
+  end
+
   fun pwrite(fd : LibC::Int, buf : Void*, n : LibC::SizeT, offset : LibC::OffT) : LibC::SSizeT
   fun waitid(idtype : LibC::Int, id : LibC::UInt, info : SiginfoChild*, options : LibC::Int) : LibC::Int
 end

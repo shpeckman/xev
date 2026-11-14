@@ -101,7 +101,8 @@ loop.timer(timer, 5.seconds) { puts "late"; nil }
 loop.timer_reset(timer, cancel, 10.milliseconds) { puts "early"; nil }
 ```
 
-`timer_reset` moves an active timer, or starts it when idle. Keep *cancel*
+`timer_reset` moves an active timer, or starts it when idle, and raises
+`ArgumentError` for a completion running another operation. Keep *cancel*
 alive until the timer fires. `cancel(target, c)` finishes *target* with
 `TimerTrigger::Cancel` (timers) or `Result#canceled?` (I/O).
 
