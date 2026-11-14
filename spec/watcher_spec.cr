@@ -190,5 +190,20 @@ describe "watchers" do
       loop.run
       loop.close
     end
+
+    it "observes a process that already exited" do
+      loop = Xev::Loop.new(kind)
+      child = Process.new("sh", ["-c", "exit 4"])
+      watcher = Xev::Process.new(child.pid)
+      info = LibXev::SiginfoChild.new
+      # P_PID with WEXITED | WNOWAIT: block until exit without reaping.
+      LibXev.waitid(1, child.pid.to_u32, pointerof(info), LibXev::WEXITED | 0x01000000).should eq 0
+      status = nil
+      watcher.wait(loop, Xev::Completion.new) { |_, _, s| status = s; nil }
+      loop.run
+      status.should eq Process::Status[4]
+      watcher.close
+      loop.close
+    end
   end
 end

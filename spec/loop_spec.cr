@@ -304,6 +304,112 @@ describe Xev::Loop do
       file.close
       File.delete(path)
     end
+
+    it "polls a pipe and reports the fired events" do
+      loop = Xev::Loop.new(kind)
+      reader, writer = IO.pipe
+      events = nil
+      loop.poll(Xev::Completion.new, reader.fd, :in) do |_, _, r|
+        events = Xev::PollEvents.new(r.value)
+        nil
+      end
+      loop.run(:no_wait)
+      events.should be_nil
+      writer.write("x".to_slice)
+      loop.run
+      events.not_nil!.in?.should be_true
+      reader.close
+      writer.close
+      loop.close
+    end
+
+    it "polls a timerfd" do
+      loop = Xev::Loop.new(kind)
+      fd = LibC.timerfd_create(LibC::CLOCK_MONOTONIC, LibC::TFD_NONBLOCK | LibC::TFD_CLOEXEC)
+      fd.should be >= 0
+      spec = LibC::Itimerspec.new
+      spec.it_value.tv_nsec = 1_000_000
+      LibC.timerfd_settime(fd, 0, pointerof(spec), nil).should eq 0
+      events = nil
+      loop.poll(Xev::Completion.new, fd, :in) { |_, _, r| events = Xev::PollEvents.new(r.value); nil }
+      loop.run
+      events.not_nil!.in?.should be_true
+      LibC.close(fd)
+      loop.close
+    end
+
+    it "polls a regular file as ready" do
+      path = File.tempname("xev")
+      File.write(path, "data")
+      file = File.open(path)
+      loop = Xev::Loop.new(kind)
+      events = nil
+      loop.poll(Xev::Completion.new, file.fd, :in) { |_, _, r| events = Xev::PollEvents.new(r.value); nil }
+      loop.run
+      events.not_nil!.in?.should be_true
+      file.close
+      File.delete(path)
+      loop.close
+    end
+
+    it "keeps an operation on a closed fd pending until canceled" do
+      loop = Xev::Loop.new(kind)
+      reader, writer = IO.pipe
+      read = Xev::Completion.new
+      result = nil
+      loop.read(read, reader.fd, Bytes.new(8)) { |_, _, r| result = r; nil }
+      loop.run(:no_wait)
+      reader.close
+      3.times { loop.run(:no_wait) }
+      result.should be_nil
+      read.state.should eq Xev::State::Active
+      loop.cancel(read, Xev::Completion.new) { nil }
+      loop.run
+      result.not_nil!.canceled?.should be_true
+      writer.close
+      loop.close
+    end
+
+    it "passes a file descriptor with SCM_RIGHTS" do
+      loop = Xev::Loop.new(kind)
+      left, right = UNIXSocket.pair
+      reader, writer = IO.pipe
+      space = 24 # CMSG_SPACE(sizeof(Int32))
+
+      out_control = Bytes.new(space)
+      header = out_control.to_unsafe.as(LibC::Cmsghdr*)
+      header.value.cmsg_len = 20 # CMSG_LEN(sizeof(Int32))
+      header.value.cmsg_level = LibC::SOL_SOCKET
+      header.value.cmsg_type = 1 # SCM_RIGHTS
+      (out_control.to_unsafe + sizeof(LibC::Cmsghdr)).as(Int32*).value = writer.fd
+      payload = "f".to_slice
+      out_iov = LibC::Iovec.new(iov_base: payload.to_unsafe.as(Void*), iov_len: 1)
+      out_msg = LibC::Msghdr.new(msg_iov: pointerof(out_iov), msg_iovlen: 1,
+        msg_control: out_control.to_unsafe.as(Void*), msg_controllen: space)
+
+      in_control = Bytes.new(space)
+      in_byte = Bytes.new(1)
+      in_iov = LibC::Iovec.new(iov_base: in_byte.to_unsafe.as(Void*), iov_len: 1)
+      in_msg = LibC::Msghdr.new(msg_iov: pointerof(in_iov), msg_iovlen: 1,
+        msg_control: in_control.to_unsafe.as(Void*), msg_controllen: space)
+
+      loop.recvmsg(Xev::Completion.new, left.fd, pointerof(in_msg)) { |_, _, r| r.value.should eq 1; nil }
+      loop.sendmsg(Xev::Completion.new, right.fd, pointerof(out_msg)) { |_, _, r| r.value.should eq 1; nil }
+      loop.run
+
+      received = in_control.to_unsafe.as(LibC::Cmsghdr*).value
+      received.cmsg_type.should eq 1
+      fd = (in_control.to_unsafe + sizeof(LibC::Cmsghdr)).as(Int32*).value
+      fd.should_not eq writer.fd
+      LibC.write(fd, "via".to_unsafe, 3).should eq 3
+      LibC.close(fd)
+      writer.close
+      reader.gets_to_end.should eq "via"
+      reader.close
+      left.close
+      right.close
+      loop.close
+    end
   end
 
   it "shares a thread pool between epoll loops" do

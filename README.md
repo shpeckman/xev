@@ -186,10 +186,10 @@ crystal run --release bench/async_pummel.cr -- auto 4 1000000
   collect with `::Process#wait`.
 - Inside a raw `Thread.new`, use `Thread.sleep` rather than `sleep`: `sleep`
   needs a Crystal event loop that `Loop#run` does not drive.
-- On epoll, a callback that closes its own fd and opens another one with the
-  same number before returning without rearming can lose the new fd's
-  registration, as in libxev. Close fds through `Loop#close` or after the
-  callback returns.
+- Closing an fd does not finish the operations waiting on it, as in libxev:
+  epoll silently drops the registration and io_uring keeps the file open, so
+  the completion stays active and `run(:until_done)` never returns. Cancel
+  pending operations before closing their fd.
 - Only Linux is supported. libxev's kqueue, IOCP and WASI backends and its C
   API are not ported.
 

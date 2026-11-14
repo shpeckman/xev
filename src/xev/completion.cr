@@ -303,6 +303,7 @@ module Xev
             when .sendmsg?  then LibC.sendmsg(fd, msg_ptr, @flags | LibXev::MSG_NOSIGNAL).to_i64
             when .close?    then LibC.close(fd).to_i64
             when .shutdown? then LibC.shutdown(fd, @flags).to_i64
+            when .poll?     then @flags.to_i64
             else                 0_i64
             end
       ret < 0 ? -Errno.value.value : ret.clamp(0_i64, Int32::MAX.to_i64).to_i32

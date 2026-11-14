@@ -61,7 +61,7 @@ module Xev
           next
         end
         c = Pointer(Void).new(data).as(Completion)
-        res = c.perform
+        res = c.op.poll? ? @events[i].events.to_i32! : c.perform
         next if res == -Errno::EAGAIN.value || res == -Errno::EINTR.value
         # The callback may reuse or free *c*, so capture its registration
         # first. A rearmed completion stays registered.
