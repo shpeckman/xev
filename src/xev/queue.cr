@@ -46,6 +46,14 @@ module Xev
       @head = c
     end
 
+    def each(& : Completion ->) : Nil
+      node = @head
+      while c = node
+        node = c.live_next
+        yield c
+      end
+    end
+
     def remove(c : Completion) : Nil
       prev = c.live_prev
       succ = c.live_next

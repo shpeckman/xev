@@ -48,7 +48,7 @@ loop.close
 | `#run(mode = :until_done)`                                       | `NoWait` processes ready work, `Once` waits for at least one completion, `UntilDone` runs until nothing is active or `#stop` is called. |
 | `#stop`, `#stopped?`                                             | Stops `#run` after the current tick.                                                                                                    |
 | `#now`, `#update_now`                                            | Cached monotonic time used for timer deadlines.                                                                                         |
-| `#close`                                                         | Releases the backend.                                                                                                                   |
+| `#close`, `#closed?`                                             | Stops pending operations without running their callbacks, waits until the kernel and the pool release their buffers, then releases the backend. Inside a callback it takes effect when `#run` returns. Afterwards `#run` and every operation raise `RuntimeError`. |
 
 Operations, each taking a `Completion` and a block:
 `noop`, `read`, `pread`, `write`, `pwrite`, `recv`, `send`, `recvmsg`,
@@ -167,6 +167,9 @@ Threads start on first use and stay parked for the life of the process.
   the syscall. A rearmed completion stays registered, so read loops cost one
   syscall per read. Timers use a pairing heap. Regular files run on the
   `ThreadPool`.
+
+`BackendKind#available?` reports whether a backend works on this kernel;
+`Loop.new(:io_uring)` raises when it does not.
 
 File descriptors created by watchers are non-blocking and close-on-exec.
 

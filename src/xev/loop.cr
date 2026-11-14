@@ -5,6 +5,11 @@ module Xev
     Auto
     IoUring
     Epoll
+
+    # Returns `true` when a loop can run on this backend; `Auto` always can.
+    def available? : Bool
+      !io_uring? || Backend::Uring.available?
+    end
   end
 
   # Callback-based event loop.
@@ -60,13 +65,15 @@ module Xev
 
     # Runs completions according to *mode*.
     #
-    # Raises `RuntimeError` when called from inside a callback of this loop.
+    # Raises `RuntimeError` when called from inside a callback of this loop
+    # or after `#close`.
     def run(mode : RunMode = :until_done) : Nil
       raise RuntimeError.new("nested Loop#run") if @in_run
+      check_open
       @in_run = true
       begin
         loop do
-          break if @stopped || @active == 0
+          break if @stopped || @closed || @active == 0
           before = @delivered
           update_now
           @impl.tick(self, !mode.no_wait?)
@@ -74,6 +81,7 @@ module Xev
         end
       ensure
         @in_run = false
+        release if @closed
       end
     end
 
@@ -99,17 +107,32 @@ module Xev
       @now = LibUring::KernelTimespec.new(tv_sec: ts.tv_sec.to_i64, tv_nsec: ts.tv_nsec.to_i64)
     end
 
-    # Releases the backend's kernel resources. The loop is unusable afterwards.
+    # Stops every pending operation without running its callback and
+    # releases the backend's kernel resources.
+    #
+    # Blocks until the kernel and the thread pool let go of all buffers.
+    # Called from a callback, it takes effect when `#run` returns; later
+    # results of that run are dropped. Afterwards `#run` and every operation
+    # raise `RuntimeError`.
     def close : Nil
       return if @closed
       @closed = true
-      @impl.close
+      release unless @in_run
+    end
+
+    def closed? : Bool
+      @closed
     end
 
     # Submits *c* with the operation and callback it already holds.
     #
     # Raises `ArgumentError` when *c* is already active.
     def add(c : Completion) : Nil
+      check_open
+      submit(c)
+    end
+
+    private def submit(c : Completion) : Nil
       raise ArgumentError.new("completion is already active") unless c.state.dead?
       c.state = State::Adding
       @active += 1
@@ -268,7 +291,7 @@ module Xev
         c.callback = IGNORE
         cancel = Completion.new.prepare(Op::Cancel, IGNORE)
         cancel.target = c
-        add(cancel)
+        submit(cancel)
       end
     end
 
@@ -278,6 +301,23 @@ module Xev
     end
 
     private IGNORE = Callback.new { nil.as(Action?) }
+
+    private def check_open : Nil
+      raise RuntimeError.new("Loop is closed") if @closed
+    end
+
+    # Deletes every live completion, waits until the backend released them
+    # all, then closes the backend.
+    private def release : Nil
+      pending = [] of Completion
+      @live.each { |c| pending << c }
+      pending.each { |c| delete(c) }
+      while @active > 0
+        update_now
+        @impl.tick(self, true)
+      end
+      @impl.close
+    end
 
     # :nodoc:
     # Finishes *c* with the kernel-convention result *res* and runs its
@@ -304,6 +344,7 @@ module Xev
       c.state = State::Dead
       @active -= 1
       @live.remove(c)
+      return false if @closed
 
       op = c.op
       if op.timer? && (reset = c.reset)

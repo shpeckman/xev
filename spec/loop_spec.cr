@@ -476,6 +476,65 @@ describe Xev::Loop do
       {r1, w1, r2, w2}.each(&.close)
       loop.close
     end
+
+    it "raises when used after close" do
+      loop = Xev::Loop.new(kind)
+      loop.close
+      loop.closed?.should be_true
+      expect_raises(RuntimeError, "Loop is closed") { loop.noop(Xev::Completion.new) { nil } }
+      expect_raises(RuntimeError, "Loop is closed") { loop.run }
+      loop.close
+    end
+
+    it "closes from a callback once run returns" do
+      loop = Xev::Loop.new(kind)
+      timer = Xev::Completion.new
+      fired = false
+      loop.timer(timer, 10.seconds) { fired = true; nil }
+      loop.noop(Xev::Completion.new) { |l| l.close; nil }
+      loop.run
+      fired.should be_false
+      timer.state.dead?.should be_true
+      loop.closed?.should be_true
+    end
+
+    it "stops pending operations on close without running their callbacks" do
+      loop = Xev::Loop.new(kind)
+      reader, writer = IO.pipe
+      read = Xev::Completion.new
+      timer = Xev::Completion.new
+      calls = 0
+      loop.read(read, reader.fd, Bytes.new(8)) { calls += 1; nil }
+      loop.timer(timer, 10.seconds) { calls += 1; nil }
+      loop.run(:no_wait)
+      loop.close
+      calls.should eq 0
+      read.state.dead?.should be_true
+      timer.state.dead?.should be_true
+      reader.close
+      writer.close
+    end
+
+    it "waits for a pool task on close" do
+      loop = Xev::Loop.new(kind)
+      path = File.tempname("xev")
+      File.write(path, "data")
+      file = File.open(path)
+      c = Xev::Completion.new
+      called = false
+      Xev::File.new(file).pread(loop, c, Bytes.new(4), 0) { called = true; nil }
+      loop.close
+      called.should be_false
+      c.state.dead?.should be_true
+      file.close
+      File.delete(path)
+    end
+  end
+
+  it "reports io_uring and epoll availability" do
+    Xev::BackendKind::Epoll.available?.should be_true
+    Xev::BackendKind::Auto.available?.should be_true
+    Xev::BackendKind::IoUring.available?.should be_true
   end
 
   it "shares a thread pool between epoll loops" do

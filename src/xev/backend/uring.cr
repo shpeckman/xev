@@ -51,6 +51,17 @@ module Xev
       new(fd, params)
     end
 
+    @@available : Bool? = nil
+
+    # Returns `true` when `.open` succeeds on this kernel; probes once.
+    def self.available? : Bool
+      available = @@available
+      return available unless available.nil?
+      ring = open(2)
+      ring.try &.close
+      @@available = !ring.nil?
+    end
+
     private def self.supported?(fd : Int32) : Bool
       probe = LibUring::Probe.new
       ret = LibC.syscall(LibUring::SYS_IO_URING_REGISTER, fd, LibUring::IORING_REGISTER_PROBE,
