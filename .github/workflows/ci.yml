@@ -7,11 +7,15 @@ on:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        crystal: [1.21.0, latest]
     steps:
       - uses: actions/checkout@v7
       - uses: crystal-lang/install-crystal@v1
         with:
-          crystal: latest
+          crystal: ${{ matrix.crystal }}
       - name: Format
         run: crystal tool format --check src spec examples bench
       - name: Specs
