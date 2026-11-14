@@ -12,6 +12,7 @@ require "./xev/process"
 require "./xev/tcp"
 require "./xev/udp"
 require "./xev/file"
+require "./xev/runner"
 
 # Callback-based event loop on io_uring and epoll, ported from libxev.
 #

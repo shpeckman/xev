@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: latest
+      - name: Format
+        run: crystal tool format --check src spec examples bench
+      - name: Specs
+        run: crystal spec --order random
+      - name: Examples and benchmarks
+        run: for f in examples/*.cr bench/*.cr; do crystal build --no-codegen "$f" || exit 1; done
+      - name: Docs
+        run: crystal docs

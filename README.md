@@ -114,7 +114,7 @@ alive until the timer fires. `cancel(target, c)` finishes *target* with
 | `Xev::UDP`     | `.new(address)`, `#bind`, `#local_address`, `#read` (sender in `Completion#address`), `#write(…, address)`, `#close`                          |
 | `Xev::File`    | `.new(io)`, `.new(fd)`, `#read`, `#pread`, `#write`, `#pwrite`, `#queue_write`, `#queue_pwrite`, `#poll`, `#close` |
 | `Xev::Async`   | `#notify` from any thread, `#wait` on the loop thread, `#close`                                                                               |
-| `Xev::Process` | `.new(pid)`, `#wait` (yields `::Process::Status | Error`), `#close`                                                                           |
+| `Xev::Process` | `.new(process)`, `.new(pid)`, `#wait` (yields `::Process::Status | Error`), `#close`                                                          |
 
 ```crystal
 server = Xev::TCP.new(Socket::IPAddress.new("127.0.0.1", 3131))
@@ -144,6 +144,37 @@ tcp.queue_write(loop, queue, Xev::Completion.new, body) { |_, _, r| puts r.value
 
 Use one `WriteQueue` per fd. `#size` and `#empty?` report writes not yet
 finished.
+
+`Xev::Process.new(process)` takes the status from `::Process#wait`, so it
+is reliable even though Crystal's runtime reaps every child itself; do not
+call `#wait` on that `::Process` yourself. `.new(pid)` reads the status of a
+zombie without reaping it, and its wait ends with `Errno::ECHILD` when the
+runtime reaped the child first.
+
+### Fibers
+
+`Xev::Runner` runs a loop on its own thread (an `Isolated` execution
+context). Its operations take an fd instead of a completion, suspend the
+calling fiber until they finish and return the `Result`; any number of
+fibers may share one runner.
+
+```crystal
+runner = Xev::Runner.new
+spawn do
+  runner.timer(10.milliseconds)
+  runner.write(writer.fd, "ping".to_slice)
+end
+buffer = Bytes.new(4)
+runner.read(reader.fd, buffer).value # => 4
+runner.close
+```
+
+Operations: `read`, `pread`, `write`, `pwrite`, `recv`, `send`, `recvmsg`
+(returns `{Result, Socket::IPAddress?}`), `sendmsg`, `accept`, `connect`,
+`close(fd)`, `shutdown`, `poll`, `timer`. `#close` cancels pending
+operations, whose fibers receive canceled results, and stops the thread;
+later operations raise `RuntimeError`. Buffers stay borrowed until the call
+returns.
 
 ### Thread pool
 
@@ -195,10 +226,6 @@ shows how late the last timer fired.
 
 ## Caveats
 
-- Crystal reaps children started with `::Process` through its SIGCHLD
-  handler, which can race `Xev::Process#wait` and fail it with `ECHILD`. Watch
-  processes spawned by other means, or ones whose status you do not also
-  collect with `::Process#wait`.
 - Inside a raw `Thread.new`, use `Thread.sleep` rather than `sleep`: `sleep`
   needs a Crystal event loop that `Loop#run` does not drive.
 - Closing an fd does not finish the operations waiting on it, as in libxev:

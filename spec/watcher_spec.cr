@@ -1,7 +1,5 @@
 require "./spec_helper"
 
-LOCALHOST = Socket::IPAddress.new("127.0.0.1", 0)
-
 lib LibPty
   fun openpty(parent : LibC::Int*, child : LibC::Int*, name : LibC::Char*, termios : Void*, winsize : Void*) : LibC::Int
 end
@@ -32,11 +30,37 @@ describe "watchers" do
     it "observes a process exit" do
       loop = Xev::Loop.new(kind)
       child = Process.new("sh", ["-c", "exit 7"])
-      watcher = Xev::Process.new(child.pid)
+      watcher = Xev::Process.new(child)
       status = nil
       watcher.wait(loop, Xev::Completion.new) { |_, _, s| status = s; nil }
       loop.run
       status.should eq Process::Status[7]
+      watcher.close
+      loop.close
+    end
+
+    it "observes a process the runtime reaped first" do
+      loop = Xev::Loop.new(kind)
+      child = Process.new("sh", ["-c", "exit 5"])
+      watcher = Xev::Process.new(child)
+      sleep 50.milliseconds
+      status = nil
+      watcher.wait(loop, Xev::Completion.new) { |_, _, s| status = s; nil }
+      loop.run
+      status.should eq Process::Status[5]
+      watcher.close
+      loop.close
+    end
+
+    it "reports ECHILD for a pid the runtime reaped first" do
+      loop = Xev::Loop.new(kind)
+      child = Process.new("sh", ["-c", "exit 6"])
+      watcher = Xev::Process.new(child.pid)
+      child.wait
+      status = nil
+      watcher.wait(loop, Xev::Completion.new) { |_, _, s| status = s; nil }
+      loop.run
+      status.as(Xev::Error).errno.should eq Errno::ECHILD
       watcher.close
       loop.close
     end
@@ -210,7 +234,7 @@ describe "watchers" do
       watcher = Xev::Process.new(child.pid)
       info = LibXev::SiginfoChild.new
       # P_PID with WEXITED | WNOWAIT: block until exit without reaping.
-      LibXev.waitid(1, child.pid.to_u32, pointerof(info), LibXev::WEXITED | 0x01000000).should eq 0
+      LibXev.waitid(1, child.pid.to_u32, pointerof(info), LibXev::WEXITED | LibXev::WNOWAIT).should eq 0
       status = nil
       watcher.wait(loop, Xev::Completion.new) { |_, _, s| status = s; nil }
       loop.run

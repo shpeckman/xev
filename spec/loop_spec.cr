@@ -593,7 +593,9 @@ describe Xev::Loop do
   it "reports io_uring and epoll availability" do
     Xev::BackendKind::Epoll.available?.should be_true
     Xev::BackendKind::Auto.available?.should be_true
-    Xev::BackendKind::IoUring.available?.should be_true
+    uring = Xev::Loop.new(:io_uring) rescue nil
+    Xev::BackendKind::IoUring.available?.should eq !uring.nil?
+    uring.try &.close
   end
 
   it "shares a thread pool between epoll loops" do
