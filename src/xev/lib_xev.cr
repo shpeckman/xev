@@ -12,6 +12,7 @@ lib LibXev
   CLD_EXITED      =          1
   CLD_KILLED      =          2
   CLD_DUMPED      =          3
+  SO_ERROR        =          4
 
   struct SiginfoChild
     si_signo : Int32

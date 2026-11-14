@@ -359,7 +359,7 @@ module Xev
             when .connect?
               error = 0
               len = LibC::SocklenT.new(sizeof(Int32))
-              r = LibC.getsockopt(fd, LibC::SOL_SOCKET, LibC::SO_ERROR, pointerof(error).as(Void*), pointerof(len))
+              r = LibC.getsockopt(fd, LibC::SOL_SOCKET, LibXev::SO_ERROR, pointerof(error).as(Void*), pointerof(len))
               return r < 0 ? -Errno.value.value : -error
             when .read?     then LibC.read(fd, @buffer, @buffer.size).to_i64
             when .pread?    then LibC.pread(fd, @buffer, @buffer.size, @offset).to_i64
