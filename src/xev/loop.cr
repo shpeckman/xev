@@ -1,0 +1,280 @@
+module Xev
+  # Kernel interface a `Loop` runs on.
+  enum BackendKind : UInt8
+    # Picks `IoUring` when the kernel allows it, else `Epoll`.
+    Auto
+    IoUring
+    Epoll
+  end
+
+  # Callback-based event loop.
+  #
+  # Operations take a `Completion` and a block. The block runs on the thread
+  # calling `#run` when the operation finishes, and decides through its
+  # `Action` whether the completion stops or runs again. Buffers passed to an
+  # operation must stay unchanged until its callback runs.
+  #
+  # ```
+  # loop = Xev::Loop.new
+  # c = Xev::Completion.new
+  # loop.timer(c, 10.milliseconds) { |_, _, r| puts r.trigger }
+  # loop.run
+  # ```
+  #
+  # A loop is not thread-safe; use `Async` to wake it from other threads.
+  class Loop
+    # Returns the backend chosen at construction.
+    getter backend : BackendKind
+
+    @impl : Backend
+    @live = LiveList.new
+    @now = LibUring::KernelTimespec.new
+    @stopped = false
+    @in_run = false
+    @closed = false
+
+    # :nodoc:
+    getter active : Int32 = 0
+
+    # :nodoc:
+    getter delivered : UInt64 = 0
+
+    # Creates a loop on *backend*.
+    #
+    # *entries* sizes the io_uring submission ring. *thread_pool_size* bounds
+    # the threads that run regular-file operations under epoll. Raises
+    # `RuntimeError` when `BackendKind::IoUring` is requested but unavailable.
+    def initialize(backend : BackendKind = :auto, entries : Int32 = 256, thread_pool_size : Int32 = 4)
+      impl = (Backend::Uring.open(entries) unless backend.epoll?)
+      if impl
+        @backend = BackendKind::IoUring
+      elsif backend.io_uring?
+        raise RuntimeError.new("io_uring is not available")
+      else
+        @backend = BackendKind::Epoll
+        impl = Backend::Epoll.new(thread_pool_size)
+      end
+      @impl = impl
+      update_now
+    end
+
+    # Runs completions according to *mode*.
+    #
+    # Raises `RuntimeError` when called from inside a callback of this loop.
+    def run(mode : RunMode = :until_done) : Nil
+      raise RuntimeError.new("nested Loop#run") if @in_run
+      @in_run = true
+      begin
+        loop do
+          break if @stopped || @active == 0
+          before = @delivered
+          update_now
+          @impl.tick(self, !mode.no_wait?)
+          break if mode.no_wait? || (mode.once? && @delivered != before)
+        end
+      ensure
+        @in_run = false
+      end
+    end
+
+    # Stops the loop; `#run` returns after the current callback and later
+    # calls return at once.
+    def stop : Nil
+      @stopped = true
+    end
+
+    def stopped? : Bool
+      @stopped
+    end
+
+    # Returns the monotonic time cached at the start of the current tick.
+    def now : Time::Span
+      Time::Span.new(seconds: @now.tv_sec, nanoseconds: @now.tv_nsec.to_i32)
+    end
+
+    # Refreshes the cached time returned by `#now`.
+    def update_now : Nil
+      ts = uninitialized LibC::Timespec
+      LibC.clock_gettime(LibC::CLOCK_MONOTONIC, pointerof(ts))
+      @now = LibUring::KernelTimespec.new(tv_sec: ts.tv_sec.to_i64, tv_nsec: ts.tv_nsec.to_i64)
+    end
+
+    # Releases the backend's kernel resources. The loop is unusable afterwards.
+    def close : Nil
+      return if @closed
+      @closed = true
+      @impl.close
+    end
+
+    # Submits *c* with the operation and callback it already holds.
+    #
+    # Raises `ArgumentError` when *c* is already active.
+    def add(c : Completion) : Nil
+      raise ArgumentError.new("completion is already active") unless c.state.dead?
+      c.state = State::Adding
+      @active += 1
+      @live.add(c)
+      @impl.submit(c)
+    end
+
+    # Runs *block* on the next tick without doing I/O.
+    def noop(c : Completion, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Noop, block))
+    end
+
+    # Reads from *fd* at its current position into *buffer*.
+    def read(c : Completion, fd : Int32, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Read, block, fd, buffer))
+    end
+
+    # Reads from *fd* at *offset* into *buffer*.
+    def pread(c : Completion, fd : Int32, buffer : Bytes, offset : Int64, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Pread, block, fd, buffer, offset))
+    end
+
+    # Writes *buffer* to *fd* at its current position.
+    def write(c : Completion, fd : Int32, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Write, block, fd, buffer))
+    end
+
+    # Writes *buffer* to *fd* at *offset*.
+    def pwrite(c : Completion, fd : Int32, buffer : Bytes, offset : Int64, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Pwrite, block, fd, buffer, offset))
+    end
+
+    # Receives from socket *fd* into *buffer* with recv(2) *flags*.
+    def recv(c : Completion, fd : Int32, buffer : Bytes, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Recv, block, fd, buffer, flags: flags))
+    end
+
+    # Sends *buffer* on socket *fd* with send(2) *flags*; never raises SIGPIPE.
+    def send(c : Completion, fd : Int32, buffer : Bytes, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Send, block, fd, buffer, flags: flags))
+    end
+
+    # Receives one datagram from *fd* into *buffer*; `Completion#address`
+    # returns its sender.
+    def recvmsg(c : Completion, fd : Int32, buffer : Bytes, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Recvmsg, block, fd, buffer, flags: flags))
+    end
+
+    # Sends *buffer* as one datagram on *fd* to *address*.
+    def sendmsg(c : Completion, fd : Int32, buffer : Bytes, address : ::Socket::Address, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Sendmsg, block, fd, buffer, flags: flags)
+      c.store_address(address)
+      add(c)
+    end
+
+    # Accepts a connection on listening socket *fd*; `Result#value` returns
+    # the new non-blocking socket and `Completion#address` its peer.
+    def accept(c : Completion, fd : Int32, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Accept, block, fd, flags: LibC::SOCK_CLOEXEC | LibC::SOCK_NONBLOCK))
+    end
+
+    # Connects non-blocking socket *fd* to *address*.
+    def connect(c : Completion, fd : Int32, address : ::Socket::Address, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Connect, block, fd)
+      c.store_address(address)
+      add(c)
+    end
+
+    # Closes *fd*.
+    def close(c : Completion, fd : Int32, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Close, block, fd))
+    end
+
+    # Shuts down *how* of socket *fd*.
+    def shutdown(c : Completion, fd : Int32, how : Shutdown = :both, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Shutdown, block, fd, flags: how.value))
+    end
+
+    # Waits until *fd* reports *events*; `Result#value` holds the
+    # `PollEvents` that fired.
+    def poll(c : Completion, fd : Int32, events : PollEvents = :in, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Poll, block, fd, flags: events.value))
+    end
+
+    # Fires *block* once *after* has elapsed since `#now`.
+    def timer(c : Completion, after : Time::Span, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Timer, block)
+      c.deadline = deadline(after)
+      add(c)
+    end
+
+    # Moves timer *c* to fire *after* from `#now` with *block*, starting it
+    # when it is not running.
+    #
+    # *c_cancel* is a dead completion the loop may use to stop the old
+    # deadline; keep it alive until *c* fires.
+    def timer_reset(c : Completion, c_cancel : Completion, after : Time::Span, &block : Loop, Completion, Result -> Action?) : Nil
+      case c.state
+      in .dead?
+        timer(c, after, &block)
+      in .adding?
+        c.deadline = deadline(after)
+        c.callback = block
+      in .active?
+        c.callback = block
+        at = deadline(after)
+        return if @impl.reschedule(c, at)
+        c.reset = at
+        if c_cancel.state.dead?
+          c_cancel.prepare(Op::Cancel, IGNORE)
+          c_cancel.target = c
+          add(c_cancel)
+        end
+      end
+    end
+
+    # Cancels *target*, which finishes with `Result#canceled?`. *block*
+    # receives the cancel's own result: failure means *target* already
+    # finished or cannot be interrupted.
+    def cancel(target : Completion, c : Completion, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Cancel, block)
+      c.target = target
+      add(c)
+    end
+
+    # :nodoc:
+    def cached_now : LibUring::KernelTimespec
+      @now
+    end
+
+    private IGNORE = Callback.new { nil.as(Action?) }
+
+    # :nodoc:
+    # Finishes *c* with the kernel-convention result *res* and runs its
+    # callback. Called by the backends.
+    def complete(c : Completion, res : Int32) : Nil
+      c.state = State::Dead
+      @active -= 1
+      @live.remove(c)
+
+      op = c.op
+      if op.timer? && (reset = c.reset)
+        c.reset = nil
+        c.deadline = reset
+        add(c)
+        return
+      end
+      if res == -Errno::EINTR.value && !op.timer? && !op.cancel? && !op.close?
+        add(c)
+        return
+      end
+
+      @delivered &+= 1
+      c.finish_msg
+      eof = op.reads? && res == 0 && !c.buffer.empty?
+      action = c.callback.call(self, c, Result.new(op, res, eof))
+      add(c) if action == Action::Rearm && c.state.dead?
+    end
+
+    private def deadline(after : Time::Span) : LibUring::KernelTimespec
+      span = after.to_i.to_i128 * 1_000_000_000 + after.nanoseconds
+      total = @now.tv_nsec.to_i128 + Math.max(span, 0_i128)
+      sec = @now.tv_sec.to_i128 + total // 1_000_000_000
+      return LibUring::KernelTimespec.new(tv_sec: Int64::MAX, tv_nsec: 999_999_999) if sec > Int64::MAX
+      LibUring::KernelTimespec.new(tv_sec: sec.to_i64, tv_nsec: (total % 1_000_000_000).to_i64)
+    end
+  end
+end

@@ -1,0 +1,9 @@
+# .gitignore
+/.docs/
+/docs/
+/lib/
+/bin/
+/.shards/
+/shard.lock/
+*.dwarf
+/.zig-cache/

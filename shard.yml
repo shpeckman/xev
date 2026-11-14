@@ -1,0 +1,12 @@
+name: xev
+version: 0.1.0
+
+description: |
+  Callback-based event loop for Crystal on io_uring and epoll — a port of libxev.
+
+authors:
+  - shpeckman
+
+crystal: ">= 1.21.0"
+
+license: MIT
