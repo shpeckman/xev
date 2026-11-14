@@ -7,3 +7,4 @@
 /shard.lock/
 *.dwarf
 /.zig-cache/
+/AGENTS.md
