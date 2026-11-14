@@ -116,5 +116,79 @@ describe "watchers" do
       loop.run
       loop.close
     end
+
+    it "delivers an Async#notify sent before the wait" do
+      loop = Xev::Loop.new(kind)
+      async = Xev::Async.new
+      async.notify
+      woken = false
+      async.wait(loop, Xev::Completion.new) { woken = true; nil }
+      loop.run
+      woken.should be_true
+      async.close
+      loop.close
+    end
+
+    it "coalesces several notifications into one wakeup" do
+      loop = Xev::Loop.new(kind)
+      async = Xev::Async.new
+      3.times { async.notify }
+      wakeups = 0
+      async.wait(loop, Xev::Completion.new) { wakeups += 1; nil }
+      loop.run
+      loop.noop(Xev::Completion.new) { nil }
+      loop.run
+      wakeups.should eq 1
+      async.close
+      loop.close
+    end
+
+    it "queues large TCP writes in order across short writes" do
+      loop = Xev::Loop.new(kind)
+      server = Xev::TCP.new(LOCALHOST)
+      server.bind(LOCALHOST)
+      server.listen
+      address = server.local_address
+      chunks = {Bytes.new(2 * 1024 * 1024, 1_u8), Bytes.new(2 * 1024 * 1024, 2_u8), Bytes.new(10, 3_u8)}
+      total = chunks.sum(&.size)
+      received = IO::Memory.new
+      order = [] of Int32
+      queue = Xev::WriteQueue.new
+
+      server.accept(loop, Xev::Completion.new) do |_, _, peer|
+        peer = peer.as(Xev::TCP)
+        buffer = Bytes.new(65536)
+        peer.read(loop, Xev::Completion.new, buffer) do |_, _, r|
+          received.write(buffer[0, r.value])
+          received.size < total ? Xev::Action::Rearm : nil
+        end
+        nil
+      end
+
+      client = Xev::TCP.new(address)
+      client.connect(loop, Xev::Completion.new, address) do |_, _, r|
+        r.ok?.should be_true
+        chunks.each_with_index do |chunk, i|
+          client.queue_write(loop, queue, Xev::Completion.new, chunk) do |_, _, w|
+            w.value.should eq chunk.size
+            order << i
+            nil
+          end
+        end
+        nil
+      end
+
+      loop.run
+      order.should eq [0, 1, 2]
+      received.size.should eq total
+      bytes = received.to_slice
+      bytes[0].should eq 1
+      bytes[chunks[0].size].should eq 2
+      bytes[total - 1].should eq 3
+      server.close(loop, Xev::Completion.new) { nil }
+      client.close(loop, Xev::Completion.new) { nil }
+      loop.run
+      loop.close
+    end
   end
 end

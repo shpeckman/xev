@@ -40,6 +40,18 @@ module Xev
       loop.pwrite(c, @fd, buffer, offset, &block)
     end
 
+    # Appends *buffer* to *queue* for writing at the current position;
+    # *block* runs once all of it was written. See `WriteQueue`.
+    def queue_write(loop : Loop, queue : WriteQueue, c : Completion, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
+      queue.push(loop, c, Op::Write, @fd, buffer, 0_i64, block)
+    end
+
+    # Appends *buffer* to *queue* for writing at *offset*; *block* runs once
+    # all of it was written. See `WriteQueue`.
+    def queue_pwrite(loop : Loop, queue : WriteQueue, c : Completion, buffer : Bytes, offset : Int64, &block : Loop, Completion, Result -> Action?) : Nil
+      queue.push(loop, c, Op::Pwrite, @fd, buffer, offset, block)
+    end
+
     # Closes the descriptor.
     def close(loop : Loop, c : Completion, &block : Loop, Completion, Result -> Action?) : Nil
       loop.close(c, @fd, &block)

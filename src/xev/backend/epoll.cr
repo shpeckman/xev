@@ -11,12 +11,12 @@ module Xev
     @events : Pointer(LibC::EpollEvent)
     @submissions = Queue.new
     @timers = TimerHeap.new
-    @pool : Fiber::ExecutionContext::Parallel? = nil
     @pool_done = Atomic(UInt64).new(0_u64)
+    @pool_pending = Atomic(Int32).new(0)
     @wake_fd : Int32 = -1
     @closed = false
 
-    def initialize(@pool_size : Int32)
+    def initialize(@pool : ThreadPool)
       @fd = LibC.epoll_create1(LibC::EPOLL_CLOEXEC)
       raise RuntimeError.from_errno("epoll_create1") if @fd < 0
       @events = Pointer(LibC::EpollEvent).malloc(EVENTS)
@@ -62,16 +62,32 @@ module Xev
         end
         c = Pointer(Void).new(data).as(Completion)
         res = c.perform
-        next if res == -Errno::EAGAIN.value
-        unregister(c)
-        loop.complete(c, res)
+        next if res == -Errno::EAGAIN.value || res == -Errno::EINTR.value
+        # The callback may reuse or free *c*, so capture its registration
+        # first. A rearmed completion stays registered.
+        dup = c.dup_fd
+        fd = dup >= 0 ? dup : c.fd
+        if loop.complete_rearmed(c, res)
+          c.prepare_msg if c.op.recvmsg? || c.op.sendmsg?
+          next
+        end
+        LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_DEL, fd, nil)
+        if dup >= 0
+          LibC.close(dup)
+          c.dup_fd = -1 if c.dup_fd == dup
+        end
       end
       drain_pool(loop)
     end
 
+    # Waits for running pool tasks, which still write the wakeup eventfd,
+    # before releasing the descriptors.
     def close : Nil
       return if @closed
       @closed = true
+      while @pool_pending.get(:acquire) > 0
+        Thread.sleep(1.millisecond)
+      end
       LibC.close(@wake_fd) if @wake_fd >= 0
       LibC.close(@fd)
     end
@@ -187,19 +203,25 @@ module Xev
     end
 
     private def schedule(c : Completion) : Nil
-      pool = @pool ||= begin
-        @wake_fd = LibC.eventfd(0, LibC::EFD_CLOEXEC)
-        raise RuntimeError.from_errno("eventfd") if @wake_fd < 0
+      if @wake_fd < 0
+        wake_fd = LibC.eventfd(0, LibC::EFD_CLOEXEC)
+        raise RuntimeError.from_errno("eventfd") if wake_fd < 0
         ev = LibC::EpollEvent.new
         ev.events = LibC::EPOLLIN
         ev.data.u64 = 0_u64
-        raise RuntimeError.from_errno("epoll_ctl") if LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_ADD, @wake_fd, pointerof(ev)) != 0
-        Fiber::ExecutionContext::Parallel.new("xev-pool", @pool_size)
+        if LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_ADD, wake_fd, pointerof(ev)) != 0
+          errno = Errno.value
+          LibC.close(wake_fd)
+          raise RuntimeError.from_os_error("epoll_ctl", errno)
+        end
+        @wake_fd = wake_fd
       end
       c.pooled = true
-      pool.spawn(name: "xev-task") do
+      @pool_pending.add(1, :relaxed)
+      @pool.spawn do
         c.task_result = c.perform
         push_done(c)
+        @pool_pending.sub(1, :release)
       end
     end
 
@@ -217,7 +239,7 @@ module Xev
     end
 
     private def drain_pool(loop : Loop) : Nil
-      return unless @pool
+      return if @wake_fd < 0
       head = @pool_done.swap(0_u64, :acquire)
       node = head == 0 ? nil : Pointer(Void).new(head).as(Completion)
       while c = node

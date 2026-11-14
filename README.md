@@ -19,8 +19,9 @@ dependencies:
     path: ~/.lib/crystal/xev
 ```
 
-Then run `shards install`. Requires Crystal >= 1.21 and Linux 5.11+ for io_uring
-(5.4+ for `Xev::Process`). Without io_uring the loop uses epoll.
+Then run `shards install`. Requires Crystal >= 1.21 and Linux; io_uring needs
+5.11+ (5.4+ for `Xev::Process`). On older kernels, or where io_uring is disabled,
+the loop uses epoll.
 
 ## Usage
 
@@ -41,18 +42,24 @@ loop.close
 
 ### Loop
 
-| Method | Purpose |
-|---|---|
-| `Loop.new(backend = :auto, entries = 256, thread_pool_size = 4)` | Creates a loop on `BackendKind::Auto`, `IoUring` or `Epoll`. |
-| `#run(mode = :until_done)` | `NoWait` processes ready work, `Once` waits for at least one completion, `UntilDone` runs until nothing is active or `#stop` is called. |
-| `#stop`, `#stopped?` | Stops `#run` after the current tick. |
-| `#now`, `#update_now` | Cached monotonic time used for timer deadlines. |
-| `#close` | Releases the backend. |
+| Method                                                           | Purpose                                                                                                                                 |
+|------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
+| `Loop.new(backend = :auto, entries = 256, thread_pool = ThreadPool.default)` | Creates a loop on `BackendKind::Auto`, `IoUring` or `Epoll`. |
+| `#run(mode = :until_done)`                                       | `NoWait` processes ready work, `Once` waits for at least one completion, `UntilDone` runs until nothing is active or `#stop` is called. |
+| `#stop`, `#stopped?`                                             | Stops `#run` after the current tick.                                                                                                    |
+| `#now`, `#update_now`                                            | Cached monotonic time used for timer deadlines.                                                                                         |
+| `#close`                                                         | Releases the backend.                                                                                                                   |
 
 Operations, each taking a `Completion` and a block:
 `noop`, `read`, `pread`, `write`, `pwrite`, `recv`, `send`, `recvmsg`,
 `sendmsg`, `accept`, `connect`, `close`, `shutdown`, `poll`, `timer`,
 `timer_reset`, `cancel`, and `add` to resubmit a completion as is.
+
+`recvmsg` and `sendmsg` take either one buffer (plus the destination address
+for `sendmsg`) or a pointer to your own `LibC::Msghdr` with several buffers,
+an address and control messages. The `msghdr` must stay valid until the
+callback runs; after `recvmsg` the kernel has updated its lengths and
+`msg_flags` (for example `MSG_TRUNC`).
 
 ### Callbacks
 
@@ -69,15 +76,15 @@ Buffers must stay untouched until the callback runs.
 
 `Result` holds the kernel's raw outcome:
 
-| Method | Returns |
-|---|---|
-| `#ok?` | Success, including an expired timer. |
-| `#value` | Bytes transferred, accepted fd, or poll events; raises `Xev::Error` on failure and `IO::EOFError` at end of file. |
-| `#value?` | Value or `nil`. |
-| `#eof?` | A read returned 0 bytes into a non-empty buffer. |
-| `#errno`, `#error` | Failure as `Errno` or `Xev::Error`. |
-| `#canceled?` | The operation was canceled. |
-| `#trigger` | For timers: `Expiration`, `Cancel` or `Failure`. |
+| Method             | Returns                                                                                                           |
+|--------------------|-------------------------------------------------------------------------------------------------------------------|
+| `#ok?`             | Success, including an expired timer.                                                                              |
+| `#value`           | Bytes transferred, accepted fd, or poll events; raises `Xev::Error` on failure and `IO::EOFError` at end of file. |
+| `#value?`          | Value or `nil`.                                                                                                   |
+| `#eof?`            | A read returned 0 bytes into a non-empty buffer.                                                                  |
+| `#errno`, `#error` | Failure as `Errno` or `Xev::Error`.                                                                               |
+| `#canceled?`       | The operation was canceled.                                                                                       |
+| `#trigger`         | For timers: `Expiration`, `Cancel` or `Failure`.                                                                  |
 
 `Completion#address` returns the peer address after `accept`, `connect`,
 `recvmsg` and `sendmsg`.
@@ -97,13 +104,13 @@ alive until the timer fires. `cancel(target, c)` finishes *target* with
 
 ### Watchers
 
-| Type | Operations |
-|---|---|
-| `Xev::TCP` | `.new(address)`, `#bind`, `#listen`, `#local_address`, `#accept` (yields `TCP | Error`), `#connect`, `#read`, `#write`, `#shutdown`, `#close` |
-| `Xev::UDP` | `.new(address)`, `#bind`, `#local_address`, `#read` (sender in `Completion#address`), `#write(…, address)`, `#close` |
-| `Xev::File` | `.new(io)`, `.new(fd)`, `#read`, `#pread`, `#write`, `#pwrite`, `#close` |
-| `Xev::Async` | `#notify` from any thread, `#wait` on the loop thread, `#close` |
-| `Xev::Process` | `.new(pid)`, `#wait` (yields `::Process::Status | Error`), `#close` |
+| Type           | Operations                                                                                                                                    |
+|----------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
+| `Xev::TCP`     | `.new(address)`, `#bind`, `#listen`, `#local_address`, `#accept` (yields `TCP | Error`), `#connect`, `#read`, `#write`, `#queue_write`, `#shutdown`, `#close` |
+| `Xev::UDP`     | `.new(address)`, `#bind`, `#local_address`, `#read` (sender in `Completion#address`), `#write(…, address)`, `#close`                          |
+| `Xev::File`    | `.new(io)`, `.new(fd)`, `#read`, `#pread`, `#write`, `#pwrite`, `#queue_write`, `#queue_pwrite`, `#close` |
+| `Xev::Async`   | `#notify` from any thread, `#wait` on the loop thread, `#close`                                                                               |
+| `Xev::Process` | `.new(pid)`, `#wait` (yields `::Process::Status | Error`), `#close`                                                                           |
 
 ```crystal
 server = Xev::TCP.new(Socket::IPAddress.new("127.0.0.1", 3131))
@@ -117,16 +124,59 @@ end
 
 See `examples/` for a timer and a TCP echo server.
 
+### Ordered writes
+
+`#write` performs one write, which may be short, and several writes in flight
+on one fd have no order. `queue_write` (and `File#queue_pwrite`) appends to a
+`WriteQueue` instead: one write runs at a time, short writes resubmit the
+rest of the buffer, and each callback runs once its whole buffer was written,
+in submission order, with `Result#value` returning the buffer size.
+
+```crystal
+queue = Xev::WriteQueue.new
+tcp.queue_write(loop, queue, Xev::Completion.new, header) { nil }
+tcp.queue_write(loop, queue, Xev::Completion.new, body) { |_, _, r| puts r.value; nil }
+```
+
+Use one `WriteQueue` per fd. `#size` and `#empty?` report writes not yet
+finished.
+
+### Thread pool
+
+On the epoll backend, regular files cannot be polled, so their operations run
+on a `ThreadPool`. Loops share `ThreadPool.default` (4 threads) unless given
+their own:
+
+```crystal
+pool = Xev::ThreadPool.new(8)
+loop = Xev::Loop.new(:epoll, thread_pool: pool)
+```
+
+Threads start on first use and stay parked for the life of the process.
+`Loop#close` waits for file operations still running on the pool.
+
 ## Backends
 
 - **io_uring** — every operation is a submission queue entry; timers use
-  absolute monotonic timeouts.
+  absolute monotonic timeouts. `BackendKind::Auto` uses io_uring only when the
+  kernel supports every operation and fast poll.
 - **epoll** — sockets, pipes and eventfds wait for readiness and then perform
-  the syscall. Timers use a pairing heap. Regular files cannot be polled, so
-  their operations run on a `Fiber::ExecutionContext::Parallel` pool of
-  *thread_pool_size* threads.
+  the syscall. A rearmed completion stays registered, so read loops cost one
+  syscall per read. Timers use a pairing heap. Regular files run on the
+  `ThreadPool`.
 
 File descriptors created by watchers are non-blocking and close-on-exec.
+
+## Benchmarks
+
+Ports of libxev's benchmarks live in `bench/`; each takes the backend
+(`auto`, `io_uring` or `epoll`) and a count:
+
+```sh
+crystal run --release bench/million_timers.cr -- epoll 1000000
+crystal run --release bench/ping_pongs.cr -- io_uring 100000
+crystal run --release bench/async_pummel.cr -- auto 4 1000000
+```
 
 ## Caveats
 
@@ -136,6 +186,10 @@ File descriptors created by watchers are non-blocking and close-on-exec.
   collect with `::Process#wait`.
 - Inside a raw `Thread.new`, use `Thread.sleep` rather than `sleep`: `sleep`
   needs a Crystal event loop that `Loop#run` does not drive.
+- On epoll, a callback that closes its own fd and opens another one with the
+  same number before returning without rearming can lose the new fd's
+  registration, as in libxev. Close fds through `Loop#close` or after the
+  callback returns.
 - Only Linux is supported. libxev's kqueue, IOCP and WASI backends and its C
   API are not ported.
 

@@ -187,6 +187,7 @@ module Xev
     @addrlen : LibC::SocklenT = 0
     @iov = LibC::Iovec.new
     @msg = LibC::Msghdr.new
+    @message : LibC::Msghdr* = Pointer(LibC::Msghdr).null
     @deadline = LibUring::KernelTimespec.new
     @reset : LibUring::KernelTimespec? = nil
     @target : Completion? = nil
@@ -210,13 +211,14 @@ module Xev
     # completion, or `nil` when the completion holds no address.
     def address : ::Socket::IPAddress?
       return unless @op.accept? || @op.connect? || @op.recvmsg? || @op.sendmsg?
+      return unless @message.null?
       family = @addr.ss_family
       return unless family == LibC::AF_INET || family == LibC::AF_INET6
       ::Socket::IPAddress.from(pointerof(@addr).as(LibC::Sockaddr*), @addrlen)
     end
 
     protected property fd, buffer, offset, flags, addrlen, deadline, reset,
-      target, callback, dup_fd, task_result, queued, pooled
+      target, callback, dup_fd, task_result, queued, pooled, message
     protected property link, live_prev, live_next, heap_child, heap_sibling, heap_prev
     protected setter op, state
 
@@ -229,7 +231,7 @@ module Xev
     end
 
     protected def msg_ptr : LibC::Msghdr*
-      pointerof(@msg)
+      @message.null? ? pointerof(@msg) : @message
     end
 
     protected def deadline_ptr : LibUring::KernelTimespec*
@@ -249,6 +251,7 @@ module Xev
       @target = nil
       @reset = nil
       @dup_fd = -1
+      @message = Pointer(LibC::Msghdr).null
       self
     end
 
@@ -260,6 +263,7 @@ module Xev
 
     # Builds the msghdr for `Recvmsg`/`Sendmsg` over `@buffer` and `@addr`.
     protected def prepare_msg : Nil
+      return unless @message.null?
       @addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage)) if @op.recvmsg?
       @iov.iov_base = @buffer.to_unsafe.as(Void*)
       @iov.iov_len = @buffer.size
@@ -272,7 +276,7 @@ module Xev
 
     # Copies the source address length written by `recvmsg` back.
     protected def finish_msg : Nil
-      @addrlen = @msg.msg_namelen if @op.recvmsg?
+      @addrlen = @msg.msg_namelen if @op.recvmsg? && @message.null?
     end
 
     # Performs the operation synchronously with a blocking or ready fd and

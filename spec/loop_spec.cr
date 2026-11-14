@@ -167,5 +167,164 @@ describe Xev::Loop do
       File.delete(path)
       loop.close
     end
+
+    it "spills submissions beyond the ring into the overflow queue" do
+      loop = Xev::Loop.new(kind, entries: 2)
+      count = 0
+      cs = Array.new(10) { Xev::Completion.new }
+      cs.each { |c| loop.noop(c) { count += 1; nil } }
+      loop.run
+      count.should eq 10
+      loop.close
+    end
+
+    it "resets a timer before the first tick" do
+      loop = Xev::Loop.new(kind)
+      t = Xev::Completion.new
+      which = nil
+      loop.timer(t, 10.seconds) { which = :old; nil }
+      loop.timer_reset(t, Xev::Completion.new, 1.millisecond) { which = :new; nil }
+      loop.run
+      which.should eq :new
+      loop.close
+    end
+
+    it "restarts a timer that already fired" do
+      loop = Xev::Loop.new(kind)
+      t = Xev::Completion.new
+      fired = 0
+      loop.timer(t, 1.millisecond) { fired += 1; nil }
+      loop.run
+      loop.timer_reset(t, Xev::Completion.new, 1.millisecond) { fired += 1; nil }
+      loop.run
+      fired.should eq 2
+      loop.close
+    end
+
+    it "fails to cancel a finished completion" do
+      loop = Xev::Loop.new(kind)
+      done = Xev::Completion.new
+      loop.noop(done) { nil }
+      loop.run
+      errno = nil
+      loop.cancel(done, Xev::Completion.new) { |_, _, r| errno = r.errno; nil }
+      loop.run
+      errno.should eq Errno::ENOENT
+      loop.close
+    end
+
+    it "cancels a pending socket read" do
+      loop = Xev::Loop.new(kind)
+      left, right = UNIXSocket.pair
+      read = Xev::Completion.new
+      canceled = false
+      loop.recv(read, left.fd, Bytes.new(8)) { |_, _, r| canceled = r.canceled?; nil }
+      loop.run(:no_wait)
+      loop.cancel(read, Xev::Completion.new) { nil }
+      loop.run
+      canceled.should be_true
+      left.close
+      right.close
+      loop.close
+    end
+
+    it "rearms a read for each chunk" do
+      loop = Xev::Loop.new(kind)
+      reader, writer = IO.pipe
+      writer.write("abc".to_slice)
+      buffer = Bytes.new(1)
+      got = IO::Memory.new
+      loop.read(Xev::Completion.new, reader.fd, buffer) do |_, _, r|
+        got.write(buffer[0, r.value])
+        got.size < 3 ? Xev::Action::Rearm : nil
+      end
+      loop.run
+      got.to_s.should eq "abc"
+      reader.close
+      writer.close
+      loop.close
+    end
+
+    it "sends and receives a caller-owned msghdr with several buffers" do
+      loop = Xev::Loop.new(kind)
+      left, right = UNIXSocket.pair(:dgram)
+      out_iov = StaticArray[
+        LibC::Iovec.new(iov_base: "ab".to_unsafe.as(Void*), iov_len: 2),
+        LibC::Iovec.new(iov_base: "cde".to_unsafe.as(Void*), iov_len: 3),
+      ]
+      out_msg = LibC::Msghdr.new(msg_iov: out_iov.to_unsafe, msg_iovlen: 2)
+      first = Bytes.new(1)
+      second = Bytes.new(2)
+      in_iov = StaticArray[
+        LibC::Iovec.new(iov_base: first.to_unsafe.as(Void*), iov_len: 1),
+        LibC::Iovec.new(iov_base: second.to_unsafe.as(Void*), iov_len: 2),
+      ]
+      in_msg = LibC::Msghdr.new(msg_iov: in_iov.to_unsafe, msg_iovlen: 2)
+      received = 0
+      loop.recvmsg(Xev::Completion.new, left.fd, pointerof(in_msg)) { |_, _, r| received = r.value; nil }
+      loop.sendmsg(Xev::Completion.new, right.fd, pointerof(out_msg)) { |_, _, r| r.value.should eq 5; nil }
+      loop.run
+      received.should eq 3
+      String.new(first).should eq "a"
+      String.new(second).should eq "bc"
+      (in_msg.msg_flags & 0x20).should_not eq 0 # MSG_TRUNC
+      left.close
+      right.close
+      loop.close
+    end
+
+    it "writes a queue of buffers to a file in order" do
+      path = File.tempname("xev")
+      file = File.open(path, "w")
+      loop = Xev::Loop.new(kind)
+      xf = Xev::File.new(file)
+      queue = Xev::WriteQueue.new
+      done = [] of Int32
+      {"one ", "two ", "three"}.each_with_index do |s, i|
+        xf.queue_pwrite(loop, queue, Xev::Completion.new, s.to_slice, i * 4_i64) { |_, _, r| done << r.value; nil }
+      end
+      queue.size.should eq 3
+      loop.run
+      queue.empty?.should be_true
+      done.should eq [4, 4, 5]
+      file.close
+      File.read(path).should eq "one two three"
+      File.delete(path)
+      loop.close
+    end
+
+    it "closes with a pool task in flight" do
+      path = File.tempname("xev")
+      File.write(path, "x" * 4096)
+      file = File.open(path)
+      loop = Xev::Loop.new(kind)
+      Xev::File.new(file).pread(loop, Xev::Completion.new, Bytes.new(4096), 0) { nil }
+      loop.run(:no_wait)
+      loop.close
+      file.close
+      File.delete(path)
+    end
+  end
+
+  it "shares a thread pool between epoll loops" do
+    pool = Xev::ThreadPool.new(2)
+    path = File.tempname("xev")
+    File.write(path, "shared")
+    file = File.open(path)
+    loops = Array.new(2) { Xev::Loop.new(:epoll, thread_pool: pool) }
+    results = loops.map do |l|
+      buffer = Bytes.new(6)
+      Xev::File.new(file).pread(l, Xev::Completion.new, buffer, 0) { nil }
+      buffer
+    end
+    loops.each(&.run)
+    results.map { |b| String.new(b) }.should eq ["shared", "shared"]
+    loops.each(&.close)
+    file.close
+    File.delete(path)
+  end
+
+  it "rejects a non-positive thread pool size" do
+    expect_raises(ArgumentError) { Xev::ThreadPool.new(0) }
   end
 end

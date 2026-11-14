@@ -3,16 +3,21 @@
 # follow include/uapi/linux/io_uring.h. The SQE is flattened: unions are
 # reduced to the member each prepared opcode uses.
 lib LibUring
-  SYS_IO_URING_SETUP = 425
-  SYS_IO_URING_ENTER = 426
+  SYS_IO_URING_SETUP    = 425
+  SYS_IO_URING_ENTER    = 426
+  SYS_IO_URING_REGISTER = 427
 
   IORING_OFF_SQ_RING =          0_i64
   IORING_OFF_CQ_RING =  0x8000000_i64
   IORING_OFF_SQES    = 0x10000000_i64
 
-  IORING_FEAT_SINGLE_MMAP = 1_u32
-  IORING_ENTER_GETEVENTS  = 1_u32
-  IORING_TIMEOUT_ABS      = 1_u32
+  IORING_FEAT_SINGLE_MMAP =  1_u32
+  IORING_ENTER_GETEVENTS  =  1_u32
+  IORING_TIMEOUT_ABS      =  1_u32
+  IORING_FEAT_FAST_POLL   = 32_u32
+  IORING_REGISTER_PROBE   =  8_u32
+  IO_URING_OP_SUPPORTED   =  1_u16
+  PROBE_OPS               =     64
 
   OP_NOP            =  0_u8
   OP_POLL_ADD       =  6_u8
@@ -88,6 +93,21 @@ lib LibUring
     user_data : UInt64
     res : Int32
     flags : UInt32
+  end
+
+  struct ProbeOp
+    op : UInt8
+    resv : UInt8
+    flags : UInt16
+    resv2 : UInt32
+  end
+
+  struct Probe
+    last_op : UInt8
+    ops_len : UInt8
+    resv : UInt16
+    resv2 : UInt32[3]
+    ops : ProbeOp[64]
   end
 
   struct KernelTimespec

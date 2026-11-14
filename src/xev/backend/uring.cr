@@ -24,8 +24,18 @@ module Xev
     @overflow = Queue.new
     @closed = false
 
+    # Opcodes `#prep` emits; the ring is only used when the kernel has all.
+    private REQUIRED_OPS = {
+      LibUring::OP_NOP, LibUring::OP_POLL_ADD, LibUring::OP_SENDMSG, LibUring::OP_RECVMSG,
+      LibUring::OP_TIMEOUT, LibUring::OP_TIMEOUT_REMOVE, LibUring::OP_ACCEPT,
+      LibUring::OP_ASYNC_CANCEL, LibUring::OP_CONNECT, LibUring::OP_CLOSE, LibUring::OP_READ,
+      LibUring::OP_WRITE, LibUring::OP_SEND, LibUring::OP_RECV, LibUring::OP_SHUTDOWN,
+    }
+
     # Creates a ring with *entries* submission slots. Returns `nil` when the
-    # kernel refuses io_uring (missing, disabled or forbidden).
+    # kernel refuses io_uring (missing, disabled or forbidden) or lacks an
+    # opcode or fast poll, which non-blocking fds need to wait instead of
+    # failing with `EAGAIN`.
     def self.open(entries : Int32) : self?
       params = LibUring::Params.new
       fd = LibC.syscall(LibUring::SYS_IO_URING_SETUP, entries.to_u32, pointerof(params)).to_i32
@@ -34,7 +44,21 @@ module Xev
         return if errno.enosys? || errno.eperm? || errno.eacces?
         raise RuntimeError.from_os_error("io_uring_setup", errno)
       end
+      unless params.features & LibUring::IORING_FEAT_FAST_POLL != 0 && supported?(fd)
+        LibC.close(fd)
+        return
+      end
       new(fd, params)
+    end
+
+    private def self.supported?(fd : Int32) : Bool
+      probe = LibUring::Probe.new
+      ret = LibC.syscall(LibUring::SYS_IO_URING_REGISTER, fd, LibUring::IORING_REGISTER_PROBE,
+        pointerof(probe), LibUring::PROBE_OPS)
+      return false if ret < 0
+      REQUIRED_OPS.all? do |op|
+        op < probe.ops_len && probe.ops[op].flags & LibUring::IO_URING_OP_SUPPORTED != 0
+      end
     end
 
     private def initialize(@fd : Int32, params : LibUring::Params)

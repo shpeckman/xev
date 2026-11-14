@@ -41,10 +41,10 @@ module Xev
 
     # Creates a loop on *backend*.
     #
-    # *entries* sizes the io_uring submission ring. *thread_pool_size* bounds
-    # the threads that run regular-file operations under epoll. Raises
-    # `RuntimeError` when `BackendKind::IoUring` is requested but unavailable.
-    def initialize(backend : BackendKind = :auto, entries : Int32 = 256, thread_pool_size : Int32 = 4)
+    # *entries* sizes the io_uring submission ring. *thread_pool* runs
+    # regular-file operations under epoll. Raises `RuntimeError` when
+    # `BackendKind::IoUring` is requested but unavailable.
+    def initialize(backend : BackendKind = :auto, entries : Int32 = 256, thread_pool : ThreadPool = ThreadPool.default)
       impl = (Backend::Uring.open(entries) unless backend.epoll?)
       if impl
         @backend = BackendKind::IoUring
@@ -52,7 +52,7 @@ module Xev
         raise RuntimeError.new("io_uring is not available")
       else
         @backend = BackendKind::Epoll
-        impl = Backend::Epoll.new(thread_pool_size)
+        impl = Backend::Epoll.new(thread_pool)
       end
       @impl = impl
       update_now
@@ -165,6 +165,24 @@ module Xev
       add(c)
     end
 
+    # Receives into the caller's *message*, which may hold several buffers,
+    # an address and a control buffer. *message* must stay valid until the
+    # callback runs; the kernel updates its lengths and `msg_flags`.
+    def recvmsg(c : Completion, fd : Int32, message : LibC::Msghdr*, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Recvmsg, block, fd, flags: flags)
+      c.message = message
+      add(c)
+    end
+
+    # Sends the caller's *message*, which may hold several buffers, an
+    # address and control messages such as `SCM_RIGHTS`. *message* must stay
+    # valid until the callback runs.
+    def sendmsg(c : Completion, fd : Int32, message : LibC::Msghdr*, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Sendmsg, block, fd, flags: flags)
+      c.message = message
+      add(c)
+    end
+
     # Accepts a connection on listening socket *fd*; `Result#value` returns
     # the new non-blocking socket and `Completion#address` its peer.
     def accept(c : Completion, fd : Int32, &block : Loop, Completion, Result -> Action?) : Nil
@@ -246,6 +264,24 @@ module Xev
     # Finishes *c* with the kernel-convention result *res* and runs its
     # callback. Called by the backends.
     def complete(c : Completion, res : Int32) : Nil
+      add(c) if deliver(c, res)
+    end
+
+    # :nodoc:
+    # Like `#complete`, but a rearmed *c* becomes active again without being
+    # resubmitted. Returns `true` in that case; the epoll backend then keeps
+    # the fd registered.
+    def complete_rearmed(c : Completion, res : Int32) : Bool
+      return false unless deliver(c, res)
+      c.state = State::Active
+      @active += 1
+      @live.add(c)
+      true
+    end
+
+    # Runs the callback of *c*; returns `true` when it asked to rearm and
+    # *c* was not resubmitted in the meantime.
+    private def deliver(c : Completion, res : Int32) : Bool
       c.state = State::Dead
       @active -= 1
       @live.remove(c)
@@ -255,18 +291,18 @@ module Xev
         c.reset = nil
         c.deadline = reset
         add(c)
-        return
+        return false
       end
       if res == -Errno::EINTR.value && !op.timer? && !op.cancel? && !op.close?
         add(c)
-        return
+        return false
       end
 
       @delivered &+= 1
       c.finish_msg
       eof = op.reads? && res == 0 && !c.buffer.empty?
       action = c.callback.call(self, c, Result.new(op, res, eof))
-      add(c) if action == Action::Rearm && c.state.dead?
+      action == Action::Rearm && c.state.dead?
     end
 
     private def deadline(after : Time::Span) : LibUring::KernelTimespec

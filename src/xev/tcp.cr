@@ -70,6 +70,12 @@ module Xev
       loop.send(c, @fd, buffer, &block)
     end
 
+    # Appends *buffer* to *queue*; *block* runs once all of it was sent.
+    # See `WriteQueue`.
+    def queue_write(loop : Loop, queue : WriteQueue, c : Completion, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
+      queue.push(loop, c, Op::Send, @fd, buffer, 0_i64, block)
+    end
+
     # Shuts down *how* of the connection.
     def shutdown(loop : Loop, c : Completion, how : Shutdown = :write, &block : Loop, Completion, Result -> Action?) : Nil
       loop.shutdown(c, @fd, how, &block)
