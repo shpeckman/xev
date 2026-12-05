@@ -27,5 +27,5 @@ require "./xev/runner"
 # See `Loop` for the entry point.
 module Xev
   # Version of this shard.
-  VERSION = "1.1.0"
+  VERSION = "1.1.1"
 end

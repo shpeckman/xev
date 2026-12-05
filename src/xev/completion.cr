@@ -131,18 +131,18 @@ module Xev
   # Both backends report the kernel convention: a non-negative value on
   # success, a negated errno on failure.
   struct Result
+    # Kept to 16 bytes so it is passed to callbacks in registers.
     getter op : Op
+    @eof : Bool
 
     # :nodoc:
     getter raw : Int32
 
-    # :nodoc:
-    getter flags : UInt32
-
-    @buffer : Bytes
+    # Start of the ring buffer a read received into, or null.
+    @data : UInt8*
 
     # :nodoc:
-    def initialize(@op : Op, @raw : Int32, @eof : Bool = false, @flags : UInt32 = 0_u32, @buffer : Bytes = Bytes.empty)
+    def initialize(@op : Op, @raw : Int32, @eof : Bool = false, @data : UInt8* = Pointer(UInt8).null)
     end
 
     # Returns `true` when the operation succeeded; an expired timer succeeds.
@@ -170,7 +170,7 @@ module Xev
     # other operations. The slice belongs to the ring and is only valid
     # until the callback returns.
     def buffer : Bytes?
-      @buffer if @flags & LibUring::IORING_CQE_F_BUFFER != 0
+      Bytes.new(@data, Math.max(@raw, 0)) unless @data.null?
     end
 
     # Returns the operation's value: bytes transferred, the accepted socket,

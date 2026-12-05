@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-05
+
+### Changed
+
+- Restored the 1.0.2 hot-path speed lost in 1.1.0 (async4 back from ~220k
+  to ~238k round trips/s on io_uring): `Result` is 16 bytes again so it is
+  passed to callbacks in registers, the SQE helpers and the callback path
+  are inlined, and rarely used features (timeouts, buffer rings, registered
+  files, file system operations, hooks) moved off the common path.
+
 ## [1.1.0] - 2026-12-05
 
 ### Added
@@ -66,6 +76,7 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
+[1.1.1]: https://github.com/shpeckman/xev/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/shpeckman/xev/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/shpeckman/xev/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/shpeckman/xev/compare/v1.0.0...v1.0.1

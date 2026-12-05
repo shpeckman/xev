@@ -47,7 +47,7 @@ module Xev
 
       expire_timers(loop)
       expire_timeouts(loop)
-      drain_pool(loop)
+      drain_pool(loop) if @wake_fd >= 0
       return if loop.active == 0
 
       timeout = !wait || loop.delivered != started ? 0 : next_timeout(loop)
@@ -75,7 +75,7 @@ module Xev
         fd = dup >= 0 ? dup : watched_fd(c)
         if loop.complete_rearmed(c, res)
           c.prepare_msg if c.op.recvmsg? || c.op.sendmsg?
-          arm_timeout(loop, c)
+          arm_timeout(loop, c) if c.timeout_ns > 0
           next
         end
         LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_DEL, fd, nil)
@@ -84,7 +84,7 @@ module Xev
           c.dup_fd = -1 if c.dup_fd == dup
         end
       end
-      drain_pool(loop)
+      drain_pool(loop) if @wake_fd >= 0
     end
 
     def close : Nil
@@ -96,7 +96,7 @@ module Xev
 
     # Forgets the timeout of *c*, which finished.
     def finish(c : Completion) : Nil
-      @deadlines.delete(c)
+      @deadlines.delete(c) unless @deadlines.empty?
     end
 
     def finalize
@@ -135,7 +135,7 @@ module Xev
       in .prepare?, .check?, .idle?
         raise "BUG: loop hook reached the backend"
       end
-      arm_timeout(loop, c)
+      arm_timeout(loop, c) if c.timeout_ns > 0
     end
 
     # The fd whose readiness *c* waits for: the output side of a sendfile.
@@ -181,7 +181,7 @@ module Xev
 
     def delete(c : Completion) : Bool
       return false if c.pooled
-      @deadlines.delete(c)
+      @deadlines.delete(c) unless @deadlines.empty?
       if c.op.timer?
         @timers.remove(c)
       elsif !c.op.cancel?

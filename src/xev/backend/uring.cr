@@ -212,13 +212,8 @@ module Xev
 
     def tick(loop : Loop, wait : Bool) : Nil
       enable if @disabled
-      until @stops.empty? || free_sqes < 1
-        stop_sqe(@stops.pop)
-      end
-      while (c = @overflow.peek) && free_sqes >= sqes_needed(c)
-        @overflow.pop
-        prep(c) if c.state.adding?
-      end
+      flush_stops unless @stops.empty?
+      flush_overflow unless @overflow.empty?
       arm_wake if @wake_fd >= 0 && !@wake_armed
 
       min = wait && cq_empty? ? 1_u32 : 0_u32
@@ -244,7 +239,22 @@ module Xev
         end
       end
       reap(loop)
-      drain_pool(loop)
+      drain_pool(loop) if @wake_fd >= 0
+    end
+
+    @[NoInline]
+    private def flush_stops : Nil
+      until @stops.empty? || free_sqes < 1
+        stop_sqe(@stops.pop)
+      end
+    end
+
+    @[NoInline]
+    private def flush_overflow : Nil
+      while (c = @overflow.peek) && free_sqes >= sqes_needed(c)
+        @overflow.pop
+        prep(c) if c.state.adding?
+      end
     end
 
     def close : Nil
@@ -398,16 +408,118 @@ module Xev
     end
 
     # Fails *c* without doing I/O: a NOP whose result is replaced by *errno*.
-    private def fail(s : LibUring::Sqe, c : Completion, errno : Errno) : LibUring::Sqe
+    private def fail(sqe : LibUring::Sqe*, c : Completion, errno : Errno) : Nil
       c.failed = true
       c.task_result = -errno.value
+      s = sqe.value
       s.opcode = LibUring::OP_NOP
       s.flags = 0_u8
       s.fd = -1
-      s
+      sqe.value = s
     end
 
+    # The operations of 1.0 stay in this method and the rest go to
+    # `#prep_rare`: a large `prep` stops being inlined into the
+    # reap-deliver-rearm path, which costs several percent on busy loops.
     private def prep(c : Completion) : Nil
+      op = c.op
+      return prep_rare(c) if op >= Op::Splice
+      c.state = State::Active
+      sqe = next_sqe
+      s = sqe.value
+      s.user_data = c.object_id
+      s.fd = c.fd
+      buffer = c.buffer
+      case op
+      when .noop?
+        s.opcode = LibUring::OP_NOP
+      when .accept?
+        s.opcode = LibUring::OP_ACCEPT
+        s.op_flags = c.flags.to_u32!
+        if c.multishot && Backend::Uring.kernel_at_least?(5, 19)
+          s.ioprio = LibUring::IORING_ACCEPT_MULTISHOT
+        else
+          c.multishot = false
+          c.expect_address
+          s.addr = c.addr_ptr.address
+          s.off = c.addrlen_ptr.address
+        end
+      when .connect?
+        s.opcode = LibUring::OP_CONNECT
+        s.addr = c.addr_ptr.address
+        s.off = c.addrlen.to_u64
+      when .close?
+        s.opcode = LibUring::OP_CLOSE
+      when .poll?
+        s.opcode = LibUring::OP_POLL_ADD
+        s.op_flags = c.flags.to_u32!
+      when .read?, .pread?
+        s.opcode = LibUring::OP_READ
+        s = rw(s, buffer, op.read? ? UInt64::MAX : c.offset.to_u64!)
+        if c.ring
+          sqe.value = s
+          select_buffer(sqe, c)
+          s = sqe.value
+        elsif !@fixed_buffers.empty?
+          sqe.value = s
+          fixed_buffer(sqe, buffer, LibUring::OP_READ_FIXED)
+          s = sqe.value
+        end
+      when .write?, .pwrite?
+        s.opcode = LibUring::OP_WRITE
+        s = rw(s, buffer, op.write? ? UInt64::MAX : c.offset.to_u64!)
+        unless @fixed_buffers.empty?
+          sqe.value = s
+          fixed_buffer(sqe, buffer, LibUring::OP_WRITE_FIXED)
+          s = sqe.value
+        end
+      when .recv?
+        s.opcode = LibUring::OP_RECV
+        s = rw(s, buffer, 0_u64)
+        s.op_flags = c.flags.to_u32!
+        if c.ring
+          sqe.value = s
+          select_buffer(sqe, c)
+          s = sqe.value
+        end
+      when .send?
+        c.zerocopy = false if c.zerocopy && !supports?(LibUring::OP_SEND_ZC)
+        s.opcode = c.zerocopy ? LibUring::OP_SEND_ZC : LibUring::OP_SEND
+        s = rw(s, buffer, 0_u64)
+        s.op_flags = (c.flags | LibXev::MSG_NOSIGNAL).to_u32!
+      when .recvmsg?, .sendmsg?
+        c.prepare_msg
+        s.opcode = op.recvmsg? ? LibUring::OP_RECVMSG : LibUring::OP_SENDMSG
+        s.addr = c.msg_ptr.address
+        s.op_flags = (op.sendmsg? ? c.flags | LibXev::MSG_NOSIGNAL : c.flags).to_u32!
+      when .shutdown?
+        s.opcode = LibUring::OP_SHUTDOWN
+        s.len = c.flags.to_u32!
+      when .timer?
+        s.opcode = LibUring::OP_TIMEOUT
+        s.fd = -1
+        s.addr = c.deadline_ptr.address
+        s.len = 1
+        s.op_flags = LibUring::IORING_TIMEOUT_ABS
+      when .cancel?
+        target = c.target.not_nil!
+        if target.pooled
+          sqe.value = s
+          fail(sqe, c, Errno::EALREADY)
+          s = sqe.value
+        else
+          s.opcode = target.op.timer? ? LibUring::OP_TIMEOUT_REMOVE : LibUring::OP_ASYNC_CANCEL
+          s.fd = -1
+          s.addr = target.object_id
+        end
+      else
+        raise "BUG: #{op} in Uring#prep"
+      end
+      commit(sqe, s, c, op)
+    end
+
+    @[NoInline]
+    private def prep_rare(c : Completion) : Nil
       op = c.op
       if op.work? || op.fs? && !supports?(fs_opcode(op))
         schedule(c)
@@ -420,70 +532,7 @@ module Xev
       s.fd = c.fd
       buffer = c.buffer
       case op
-      in .noop?
-        s.opcode = LibUring::OP_NOP
-      in .accept?
-        s.opcode = LibUring::OP_ACCEPT
-        s.op_flags = c.flags.to_u32!
-        if c.multishot && Backend::Uring.kernel_at_least?(5, 19)
-          s.ioprio = LibUring::IORING_ACCEPT_MULTISHOT
-        else
-          c.multishot = false
-          c.expect_address
-          s.addr = c.addr_ptr.address
-          s.off = c.addrlen_ptr.address
-        end
-      in .connect?
-        s.opcode = LibUring::OP_CONNECT
-        s.addr = c.addr_ptr.address
-        s.off = c.addrlen.to_u64
-      in .close?
-        s.opcode = LibUring::OP_CLOSE
-      in .poll?
-        s.opcode = LibUring::OP_POLL_ADD
-        s.op_flags = c.flags.to_u32!
-      in .read?, .pread?
-        s.opcode = LibUring::OP_READ
-        s = rw(s, buffer, op.read? ? UInt64::MAX : c.offset.to_u64!)
-        s = c.ring ? select_buffer(s, c) : fixed_buffer(s, buffer, LibUring::OP_READ_FIXED)
-      in .write?, .pwrite?
-        s.opcode = LibUring::OP_WRITE
-        s = rw(s, buffer, op.write? ? UInt64::MAX : c.offset.to_u64!)
-        s = fixed_buffer(s, buffer, LibUring::OP_WRITE_FIXED)
-      in .recv?
-        s.opcode = LibUring::OP_RECV
-        s = rw(s, buffer, 0_u64)
-        s.op_flags = c.flags.to_u32!
-        s = select_buffer(s, c) if c.ring
-      in .send?
-        c.zerocopy = false if c.zerocopy && !supports?(LibUring::OP_SEND_ZC)
-        s.opcode = c.zerocopy ? LibUring::OP_SEND_ZC : LibUring::OP_SEND
-        s = rw(s, buffer, 0_u64)
-        s.op_flags = (c.flags | LibXev::MSG_NOSIGNAL).to_u32!
-      in .recvmsg?, .sendmsg?
-        c.prepare_msg
-        s.opcode = op.recvmsg? ? LibUring::OP_RECVMSG : LibUring::OP_SENDMSG
-        s.addr = c.msg_ptr.address
-        s.op_flags = (op.sendmsg? ? c.flags | LibXev::MSG_NOSIGNAL : c.flags).to_u32!
-      in .shutdown?
-        s.opcode = LibUring::OP_SHUTDOWN
-        s.len = c.flags.to_u32!
-      in .timer?
-        s.opcode = LibUring::OP_TIMEOUT
-        s.fd = -1
-        s.addr = c.deadline_ptr.address
-        s.len = 1
-        s.op_flags = LibUring::IORING_TIMEOUT_ABS
-      in .cancel?
-        target = c.target.not_nil!
-        if target.pooled
-          s = fail(s, c, Errno::EALREADY)
-        else
-          s.opcode = target.op.timer? ? LibUring::OP_TIMEOUT_REMOVE : LibUring::OP_ASYNC_CANCEL
-          s.fd = -1
-          s.addr = target.object_id
-        end
-      in .splice?
+      when .splice?
         sp = c.splice
         s.opcode = LibUring::OP_SPLICE
         s.splice_fd_in = c.fd
@@ -492,59 +541,66 @@ module Xev
         s.off = sp.off_out.to_u64!
         s.len = sp.len
         s.op_flags = c.flags.to_u32!
-      in .sendfile?
+      when .sendfile?
         # No sendfile opcode: wait until the socket is writable, then send
         # from the loop's thread.
         c.polling = true
         s.opcode = LibUring::OP_POLL_ADD
         s.fd = c.splice.fd_out
         s.op_flags = PollEvents::Out.value.to_u32
-      in .open?
+      when .open?
         fs = c.fs
         s.opcode = LibUring::OP_OPENAT
         s.addr = fs.path.address
         s.len = fs.mode
         s.op_flags = c.flags.to_u32!
-      in .stat?
+      when .stat?
         fs = c.fs
         s.opcode = LibUring::OP_STATX
         s.addr = fs.path.address
         s.len = fs.mode
         s.off = buffer.to_unsafe.address
         s.op_flags = c.flags.to_u32!
-      in .fsync?
+      when .fsync?
         s.opcode = LibUring::OP_FSYNC
         s.op_flags = c.flags.to_u32!
-      in .rename?
+      when .rename?
         fs = c.fs
         s.opcode = LibUring::OP_RENAMEAT
         s.addr = fs.path.address
         s.len = fs.dirfd2.to_u32!
         s.off = fs.path2.address
         s.op_flags = c.flags.to_u32!
-      in .unlink?
+      when .unlink?
         fs = c.fs
         s.opcode = LibUring::OP_UNLINKAT
         s.addr = fs.path.address
         s.op_flags = c.flags.to_u32!
-      in .mkdir?
+      when .mkdir?
         fs = c.fs
         s.opcode = LibUring::OP_MKDIRAT
         s.addr = fs.path.address
         s.len = fs.mode
-      in .work?, .prepare?, .check?, .idle?
+      else
         raise "BUG: #{op} reached the io_uring backend"
       end
-      s = fixed_file(s, op) unless @fixed.empty?
+      commit(sqe, s, c, op)
+    end
 
-      if timed?(c)
-        s.flags |= LibUring::IOSQE_IO_LINK
-        sqe.value = s
-        c.linked = true
-        link_timeout(c)
-      else
-        sqe.value = s
-      end
+    # Stores *s* and applies the features that need a second look at it.
+    private def commit(sqe : LibUring::Sqe*, s : LibUring::Sqe, c : Completion, op : Op) : Nil
+      sqe.value = s
+      fixed_file(sqe, op) unless @fixed.empty?
+      link(sqe, c) if timed?(c)
+    end
+
+    @[NoInline]
+    private def link(sqe : LibUring::Sqe*, c : Completion) : Nil
+      s = sqe.value
+      s.flags |= LibUring::IOSQE_IO_LINK
+      sqe.value = s
+      c.linked = true
+      link_timeout(c)
     end
 
     private def fs_opcode(op : Op) : UInt8
@@ -571,6 +627,8 @@ module Xev
       sqe.value = s
     end
 
+    # Inlined: a call would copy the 64-byte SQE in and out.
+    @[AlwaysInline]
     private def rw(s : LibUring::Sqe, buffer : Bytes, offset : UInt64) : LibUring::Sqe
       s.addr = buffer.to_unsafe.address
       s.len = buffer.size.to_u32
@@ -580,8 +638,10 @@ module Xev
 
     # Lets the kernel pick the buffer from the completion's `BufferRing`, or
     # takes one in user space when the ring is not registered.
-    private def select_buffer(s : LibUring::Sqe, c : Completion) : LibUring::Sqe
+    @[NoInline]
+    private def select_buffer(sqe : LibUring::Sqe*, c : Completion) : Nil
       ring = c.buffer_ring.not_nil!
+      s = sqe.value
       if ring.kernel?
         s.flags |= LibUring::IOSQE_BUFFER_SELECT
         s.buf_index = ring.group
@@ -592,39 +652,43 @@ module Xev
         else
           c.multishot = false
         end
-        s
+        sqe.value = s
       else
         c.multishot = false
-        return fail(s, c, Errno::ENOBUFS) unless c.take_ring_buffer
-        rw(s, c.buffer, s.off)
+        return fail(sqe, c, Errno::ENOBUFS) unless c.take_ring_buffer
+        sqe.value = rw(s, c.buffer, s.off)
       end
     end
 
-    private def fixed_buffer(s : LibUring::Sqe, buffer : Bytes, opcode : UInt8) : LibUring::Sqe
-      return s if @fixed_buffers.empty? || buffer.empty?
+    @[NoInline]
+    private def fixed_buffer(sqe : LibUring::Sqe*, buffer : Bytes, opcode : UInt8) : Nil
+      return if @fixed_buffers.empty? || buffer.empty?
       start = buffer.to_unsafe.address
       stop = start + buffer.size
       @fixed_buffers.each_with_index do |b, i|
         base = b.to_unsafe.address
         if start >= base && stop <= base + b.size
+          s = sqe.value
           s.opcode = opcode
           s.buf_index = i.to_u16
+          sqe.value = s
           break
         end
       end
-      s
     end
 
-    private def fixed_file(s : LibUring::Sqe, op : Op) : LibUring::Sqe
+    @[NoInline]
+    private def fixed_file(sqe : LibUring::Sqe*, op : Op) : Nil
       case op
       when .read?, .pread?, .write?, .pwrite?, .recv?, .send?, .recvmsg?, .sendmsg?,
            .accept?, .connect?, .poll?, .shutdown?, .fsync?
+        s = sqe.value
         if slot = @fixed[s.fd]?
           s.fd = slot
           s.flags |= LibUring::IOSQE_FIXED_FILE
+          sqe.value = s
         end
       end
-      s
     end
 
     private def reap(loop : Loop) : Nil
@@ -639,7 +703,23 @@ module Xev
       end
     end
 
+    private SPECIAL = Completion::MULTISHOT | Completion::ZEROCOPY | Completion::LINKED |
+                      Completion::TIMED_OUT | Completion::FAILED | Completion::POLLING
+
     private def handle(loop : Loop, user_data : UInt64, res : Int32, flags : UInt32) : Nil
+      if user_data > WAKE && user_data & LINK_BIT == 0
+        c = Pointer(Void).new(user_data).as(Completion)
+        if c.bits & SPECIAL == 0
+          loop.complete(c, res, flags)
+          return
+        end
+      end
+      handle_rare(loop, user_data, res, flags)
+    end
+
+    # Internal CQEs, link timeouts, and completions with more than one CQE.
+    @[NoInline]
+    private def handle_rare(loop : Loop, user_data : UInt64, res : Int32, flags : UInt32) : Nil
       case user_data
       when 0_u64
         return
@@ -658,10 +738,7 @@ module Xev
       end
 
       c = Pointer(Void).new(user_data).as(Completion)
-      if c.bits & (Completion::MULTISHOT | Completion::ZEROCOPY | Completion::LINKED |
-                   Completion::TIMED_OUT | Completion::FAILED | Completion::POLLING) == 0
-        loop.complete(c, res, flags)
-      elsif c.multishot
+      if c.multishot
         multishot(loop, c, res, flags)
       else
         if c.polling && res >= 0

@@ -52,6 +52,8 @@ module Xev
     @idle_hooks = [] of Completion
     # Active hooks that do not keep the loop running.
     @passive = 0
+    # Whether any hook is registered; the run loop skips them otherwise.
+    @hooked = false
     @buffer_groups : UInt16 = 0
 
     # Creates a loop on *backend*.
@@ -94,11 +96,15 @@ module Xev
           break if @stopped || @closed || @active == @passive
           before = @delivered
           update_now
-          run_hooks(@idle_hooks)
-          run_hooks(@prepare_hooks)
-          break if @stopped || @closed || @active == @passive
-          @impl.tick(self, !mode.no_wait? && @idle_hooks.empty?)
-          run_hooks(@check_hooks)
+          if @hooked
+            run_hooks(@idle_hooks)
+            run_hooks(@prepare_hooks)
+            break if @stopped || @closed || @active == @passive
+            @impl.tick(self, !mode.no_wait? && @idle_hooks.empty?)
+            run_hooks(@check_hooks)
+          else
+            @impl.tick(self, !mode.no_wait?)
+          end
           break if mode.no_wait? || (mode.once? && @delivered != before)
         end
       ensure
@@ -160,13 +166,19 @@ module Xev
       @active += 1
       @live.add(c)
       if c.op.hook?
-        c.state = State::Active
-        hooks(c.op) << c
-        @passive += 1 unless c.op.idle?
+        add_hook(c)
       else
         c.state = State::Adding
         @impl.submit(c)
       end
+    end
+
+    @[NoInline]
+    private def add_hook(c : Completion) : Nil
+      c.state = State::Active
+      hooks(c.op) << c
+      @hooked = true
+      @passive += 1 unless c.op.idle?
     end
 
     # Applies *timeout* to *c* and submits it.
@@ -210,6 +222,7 @@ module Xev
       @active -= 1
       @passive -= 1 unless c.op.idle?
       @live.remove(c)
+      @hooked = !(@prepare_hooks.empty? && @check_hooks.empty? && @idle_hooks.empty?)
     end
 
     # Runs *block* on the next tick without doing I/O.
@@ -543,7 +556,7 @@ module Xev
           c.buffer_id = -1
           ring.recycle(bid)
         end
-        @impl.finish(c) if c.timeout_ns > 0
+        finish_timeout(c) if c.timeout_ns > 0
         c.state = State::Dead
         @active -= 1
         @live.remove(c)
@@ -691,31 +704,37 @@ module Xev
       action == Action::Rearm && c.state.dead?
     end
 
+    @[NoInline]
+    private def finish_timeout(c : Completion) : Nil
+      @impl.finish(c)
+    end
+
     # Runs the callback of *c* with the result *res*.
+    @[AlwaysInline]
     private def invoke(c : Completion, res : Int32, flags : UInt32) : Action?
       @delivered &+= 1
-      @impl.finish(c) if c.timeout_ns > 0
+      finish_timeout(c) if c.timeout_ns > 0
       c.finish_msg
       op = c.op
-      ring = c.buffer_ring
-      unless ring
-        eof = op.reads? && res == 0 && !c.buffer.empty?
-        return c.callback.call(self, c, Result.new(op, res, eof, flags))
-      end
+      return invoke_ring(c, op, res, flags) if c.ring
+      eof = op.reads? && res == 0 && !c.buffer.empty?
+      c.callback.call(self, c, Result.new(op, res, eof))
+    end
 
+    @[NoInline]
+    private def invoke_ring(c : Completion, op : Op, res : Int32, flags : UInt32) : Action?
+      ring = c.buffer_ring.not_nil!
       # The kernel reports the buffer it picked in *flags*; a buffer taken in
       # user space is reported the same way.
-      bid = -1
+      bid = c.buffer_id
       if flags & LibUring::IORING_CQE_F_BUFFER != 0
         bid = (flags >> LibUring::IORING_CQE_BUFFER_SHIFT).to_i32
-      elsif (bid = c.buffer_id) >= 0
-        flags |= LibUring::IORING_CQE_F_BUFFER | (bid.to_u32 << LibUring::IORING_CQE_BUFFER_SHIFT)
       end
       c.buffer_id = -1
       c.buffer = Bytes.empty
-      data = bid >= 0 && res > 0 ? ring.slot(bid)[0, res] : Bytes.empty
+      data = bid >= 0 ? ring.slot(bid).to_unsafe : Pointer(UInt8).null
       begin
-        c.callback.call(self, c, Result.new(op, res, res == 0, flags, data))
+        c.callback.call(self, c, Result.new(op, res, res == 0, data))
       ensure
         ring.recycle(bid) if bid >= 0
       end

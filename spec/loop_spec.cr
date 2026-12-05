@@ -621,6 +621,11 @@ describe Xev::Loop do
     instance_sizeof(Xev::Completion).should be <= 216
   end
 
+  # Larger results are passed to callbacks in memory instead of registers.
+  it "keeps a result within 16 bytes" do
+    sizeof(Xev::Result).should be <= 16
+  end
+
   it "rejects a non-positive thread pool size" do
     expect_raises(ArgumentError) { Xev::ThreadPool.new(0) }
   end

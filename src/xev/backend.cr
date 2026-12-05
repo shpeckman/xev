@@ -112,6 +112,7 @@ module Xev
       LibC.write(@wake_fd, pointerof(one), sizeof(UInt64))
     end
 
+    @[NoInline]
     private def drain_pool(loop : Loop) : Nil
       return if @wake_fd < 0
       head = @pool_done.swap(0_u64, :acquire)
