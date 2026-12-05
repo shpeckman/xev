@@ -79,7 +79,7 @@ module Xev
       when LibXev::CLD_EXITED
         ::Process::Status[info.si_status]
       else
-        ::Process::Status[Signal.new(info.si_status)]
+        ::Process::Status[::Signal.new(info.si_status)]
       end
     end
   end

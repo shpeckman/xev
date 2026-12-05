@@ -12,29 +12,30 @@ Gaps between xev and a general-purpose event loop shard.
 
 ## Watchers and operations
 
-- [ ] Signal watcher (`signalfd`)
-- [ ] Unix domain sockets: accept `Socket::UNIXAddress` in the socket
-      watchers, and return it from `Completion#address` and `Runner#recvmsg`
-- [ ] Socket options: `TCP_NODELAY`, keepalive, `SO_REUSEPORT`, IPv6-only,
+- [x] Signal watcher (a signal handler and an eventfd per watcher rather
+      than `signalfd`, which would need the signal blocked in every thread)
+- [x] Unix domain sockets: `Xev::UNIX`, with Unix peers from
+      `Completion#socket_address` and `Runner#recv_from`
+- [x] Socket options: `TCP_NODELAY`, keepalive, `SO_REUSEPORT`, IPv6-only,
       UDP multicast
-- [ ] Per-operation timeouts (`IORING_OP_LINK_TIMEOUT` on io_uring, a
-      timer plus cancel on epoll)
-- [ ] File system operations: open, stat, fsync, rename, unlink, mkdir
-- [ ] File system events (inotify)
-- [ ] Async DNS resolution
-- [ ] Idle, prepare and check hooks
-- [ ] `splice` and `sendfile`
-- [ ] `Xev::Runner`: `Async` and `Process` waits, and `cancel` for a single
+- [x] Per-operation timeouts (`IORING_OP_LINK_TIMEOUT` on io_uring, a
+      deadline heap on epoll)
+- [x] File system operations: open, stat, fsync, rename, unlink, mkdir
+- [x] File system events (inotify)
+- [x] Async DNS resolution
+- [x] Idle, prepare and check hooks
+- [x] `splice` and `sendfile`
+- [x] `Xev::Runner`: `Async` and `Process` waits, and `cancel` for a single
       operation
 
 ## io_uring features
 
-- [ ] Multishot accept and recv
-- [ ] Provided buffer rings
-- [ ] Registered files and buffers
-- [ ] `IORING_SETUP_SQPOLL`, `IORING_SETUP_SINGLE_ISSUER` and
+- [x] Multishot accept and recv
+- [x] Provided buffer rings
+- [x] Registered files and buffers
+- [x] `IORING_SETUP_SQPOLL`, `IORING_SETUP_SINGLE_ISSUER` and
       `IORING_SETUP_DEFER_TASKRUN`
-- [ ] Zero-copy send
+- [x] Zero-copy send
 
 ## Ecosystem and polish
 

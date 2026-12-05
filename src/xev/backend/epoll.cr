@@ -1,9 +1,10 @@
 module Xev
   # :nodoc:
   # epoll backend. Completions wait for readiness, then `Completion#perform`
-  # runs the syscall. Timers live in a pairing heap. Regular files, which
-  # epoll rejects, run on a thread pool that reports back through an eventfd.
-  # A second operation on an already registered fd registers a dup(2) of it.
+  # runs the syscall. Timers live in a pairing heap, operation timeouts in a
+  # binary heap with lazy deletion. Regular files, which epoll rejects, and
+  # file system operations run on the thread pool. A second operation on an
+  # already registered fd registers a dup(2) of it.
   class Backend::Epoll < Backend
     private EVENTS = 128
 
@@ -11,12 +12,14 @@ module Xev
     @events : Pointer(LibC::EpollEvent)
     @submissions = Queue.new
     @timers = TimerHeap.new
-    @pool_done = Atomic(UInt64).new(0_u64)
-    @pool_pending = Atomic(Int32).new(0)
-    @wake_fd : Int32 = -1
+    # Operation timeouts: the deadline of each timed completion, and a heap
+    # of (deadline, completion) whose stale entries are skipped.
+    @deadlines = {} of Completion => Int64
+    @timeouts = [] of {Int64, Completion}
     @closed = false
 
-    def initialize(@pool : ThreadPool)
+    def initialize(pool : ThreadPool)
+      super(pool)
       @fd = LibC.epoll_create1(LibC::EPOLL_CLOEXEC)
       raise RuntimeError.from_errno("epoll_create1") if @fd < 0
       @events = Pointer(LibC::EpollEvent).malloc(EVENTS)
@@ -43,6 +46,7 @@ module Xev
       end
 
       expire_timers(loop)
+      expire_timeouts(loop)
       drain_pool(loop)
       return if loop.active == 0
 
@@ -68,9 +72,10 @@ module Xev
         # The callback may reuse or free *c*, so capture its registration
         # first. A rearmed completion stays registered.
         dup = c.dup_fd
-        fd = dup >= 0 ? dup : c.fd
+        fd = dup >= 0 ? dup : watched_fd(c)
         if loop.complete_rearmed(c, res)
           c.prepare_msg if c.op.recvmsg? || c.op.sendmsg?
+          arm_timeout(loop, c)
           next
         end
         LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_DEL, fd, nil)
@@ -82,16 +87,16 @@ module Xev
       drain_pool(loop)
     end
 
-    # Waits for running pool tasks, which still write the wakeup eventfd,
-    # before releasing the descriptors.
     def close : Nil
       return if @closed
       @closed = true
-      while @pool_pending.get(:acquire) > 0
-        Thread.sleep(1.millisecond)
-      end
-      LibC.close(@wake_fd) if @wake_fd >= 0
+      close_pool
       LibC.close(@fd)
+    end
+
+    # Forgets the timeout of *c*, which finished.
+    def finish(c : Completion) : Nil
+      @deadlines.delete(c)
     end
 
     def finalize
@@ -117,26 +122,37 @@ module Xev
         else
           loop.complete(c, -errno.value)
         end
-      in .accept?, .read?, .pread?, .recv?, .recvmsg?
+      in .accept?, .read?, .pread?, .recv?, .recvmsg?, .splice?
         c.prepare_msg if c.op.recvmsg?
         register(loop, c, LibC::EPOLLIN | LibC::EPOLLRDHUP)
-      in .write?, .pwrite?, .send?, .sendmsg?
+      in .write?, .pwrite?, .send?, .sendmsg?, .sendfile?
         c.prepare_msg if c.op.sendmsg?
         register(loop, c, LibC::EPOLLOUT)
       in .poll?
         register(loop, c, c.flags.to_u32!)
+      in .open?, .stat?, .fsync?, .rename?, .unlink?, .mkdir?, .work?
+        schedule(c)
+      in .prepare?, .check?, .idle?
+        raise "BUG: loop hook reached the backend"
       end
+      arm_timeout(loop, c)
+    end
+
+    # The fd whose readiness *c* waits for: the output side of a sendfile.
+    private def watched_fd(c : Completion) : Int32
+      c.op.sendfile? ? c.splice.fd_out : c.fd
     end
 
     private def register(loop : Loop, c : Completion, events : UInt32) : Nil
       ev = LibC::EpollEvent.new
       ev.events = events
       ev.data.u64 = c.object_id
-      return if LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_ADD, c.fd, pointerof(ev)) == 0
+      fd = watched_fd(c)
+      return if LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_ADD, fd, pointerof(ev)) == 0
 
       case errno = Errno.value
       when .eexist?
-        dup = LibC.fcntl(c.fd, LibXev::F_DUPFD_CLOEXEC, 0)
+        dup = LibC.fcntl(fd, LibXev::F_DUPFD_CLOEXEC, 0)
         if dup < 0
           loop.complete(c, -Errno.value.value)
         elsif LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_ADD, dup, pointerof(ev)) == 0
@@ -159,12 +175,13 @@ module Xev
         LibC.close(dup)
         c.dup_fd = -1
       else
-        LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_DEL, c.fd, nil)
+        LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_DEL, watched_fd(c), nil)
       end
     end
 
     def delete(c : Completion) : Bool
       return false if c.pooled
+      @deadlines.delete(c)
       if c.op.timer?
         @timers.remove(c)
       elsif !c.op.cancel?
@@ -207,64 +224,82 @@ module Xev
 
     # Milliseconds until the earliest timer, rounded up; `-1` without timers.
     private def next_timeout(loop : Loop) : Int32
-      return -1 unless t = @timers.peek
+      t = @timers.peek
+      top = @timeouts.first?
+      return -1 unless t || top
       now = loop.cached_now
-      ns = (t.deadline.tv_sec - now.tv_sec).to_i128 * 1_000_000_000 + (t.deadline.tv_nsec - now.tv_nsec)
+      ns = Int128::MAX
+      if t
+        ns = (t.deadline.tv_sec - now.tv_sec).to_i128 * 1_000_000_000 + (t.deadline.tv_nsec - now.tv_nsec)
+      end
+      ns = Math.min(ns, (top[0] &- to_ns(now)).to_i128) if top
       return 0 if ns <= 0
       ((ns + 999_999) // 1_000_000).clamp(0, Int32::MAX).to_i32
     end
 
-    private def schedule(c : Completion) : Nil
-      if @wake_fd < 0
-        wake_fd = LibC.eventfd(0, LibC::EFD_CLOEXEC)
-        raise RuntimeError.from_errno("eventfd") if wake_fd < 0
-        ev = LibC::EpollEvent.new
-        ev.events = LibC::EPOLLIN
-        ev.data.u64 = 0_u64
-        if LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_ADD, wake_fd, pointerof(ev)) != 0
-          errno = Errno.value
-          LibC.close(wake_fd)
-          raise RuntimeError.from_os_error("epoll_ctl", errno)
-        end
-        @wake_fd = wake_fd
-      end
-      c.pooled = true
-      @pool_pending.add(1, :relaxed)
-      @pool.spawn do
-        c.task_result = c.perform
-        push_done(c)
-        @pool_pending.sub(1, :release)
+    private def watch_wakeup(fd : Int32) : Nil
+      ev = LibC::EpollEvent.new
+      ev.events = LibC::EPOLLIN
+      ev.data.u64 = 0_u64
+      if LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_ADD, fd, pointerof(ev)) != 0
+        raise RuntimeError.from_errno("epoll_ctl")
       end
     end
 
-    # Pushes a finished pool task onto the lock-free stack linked through
-    # `Completion#link` and wakes the loop.
-    private def push_done(c : Completion) : Nil
-      head = @pool_done.get(:acquire)
+    # Starts the timeout of *c* when it waits for readiness. Pool tasks
+    # cannot be interrupted and ignore it.
+    private def arm_timeout(loop : Loop, c : Completion) : Nil
+      ns = c.timeout_ns
+      return if ns <= 0 || !c.state.active? || c.pooled
+      deadline = to_ns(loop.cached_now) &+ ns
+      @deadlines[c] = deadline
+      heap_push({deadline, c})
+    end
+
+    private def expire_timeouts(loop : Loop) : Nil
+      return if @timeouts.empty?
+      now = to_ns(loop.cached_now)
+      while (top = @timeouts.first?) && top[0] <= now
+        heap_pop
+        deadline, c = top
+        next unless @deadlines[c]? == deadline && c.state.active? && !c.pooled
+        @deadlines.delete(c)
+        unregister(c)
+        loop.complete(c, -Errno::ETIMEDOUT.value)
+      end
+    end
+
+    private def to_ns(ts : LibUring::KernelTimespec) : Int64
+      ts.tv_sec &* 1_000_000_000 &+ ts.tv_nsec
+    end
+
+    private def heap_push(entry : {Int64, Completion}) : Nil
+      h = @timeouts
+      h << entry
+      i = h.size - 1
+      while i > 0
+        parent = (i - 1) // 2
+        break if h[parent][0] <= h[i][0]
+        h.swap(i, parent)
+        i = parent
+      end
+    end
+
+    private def heap_pop : Nil
+      h = @timeouts
+      last = h.pop
+      return if h.empty?
+      h[0] = last
+      i = 0
       loop do
-        c.link = head == 0 ? nil : Pointer(Void).new(head).as(Completion)
-        head, ok = @pool_done.compare_and_set(head, c.object_id, :acquire_release, :acquire)
-        break if ok
+        l = 2 * i + 1
+        break if l >= h.size
+        r = l + 1
+        m = r < h.size && h[r][0] < h[l][0] ? r : l
+        break if h[i][0] <= h[m][0]
+        h.swap(i, m)
+        i = m
       end
-      one = 1_u64
-      LibC.write(@wake_fd, pointerof(one), sizeof(UInt64))
-    end
-
-    private def drain_pool(loop : Loop) : Nil
-      return if @wake_fd < 0
-      head = @pool_done.swap(0_u64, :acquire)
-      node = head == 0 ? nil : Pointer(Void).new(head).as(Completion)
-      while c = node
-        node = c.link
-        c.link = nil
-        c.pooled = false
-        loop.complete(c, c.task_result)
-      end
-    end
-
-    private def drain_wakeup : Nil
-      value = 0_u64
-      LibC.read(@wake_fd, pointerof(value), sizeof(UInt64))
     end
   end
 end

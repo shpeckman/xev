@@ -17,11 +17,35 @@ module Xev
     Pwrite
     Timer
     Cancel
+    Splice
+    Sendfile
+    Open
+    Stat
+    Fsync
+    Rename
+    Unlink
+    Mkdir
+    Work
+    Prepare
+    Check
+    Idle
 
     # :nodoc:
     # True for operations whose zero result means end of file.
     def reads? : Bool
       read? || pread? || recv? || recvmsg?
+    end
+
+    # :nodoc:
+    # True for the loop hooks, which never reach the backend.
+    def hook? : Bool
+      prepare? || check? || idle?
+    end
+
+    # :nodoc:
+    # True for path operations, which name a file instead of using `@fd`.
+    def fs? : Bool
+      open? || stat? || rename? || unlink? || mkdir?
     end
   end
 
@@ -113,7 +137,12 @@ module Xev
     getter raw : Int32
 
     # :nodoc:
-    def initialize(@op : Op, @raw : Int32, @eof : Bool = false)
+    getter flags : UInt32
+
+    @buffer : Bytes
+
+    # :nodoc:
+    def initialize(@op : Op, @raw : Int32, @eof : Bool = false, @flags : UInt32 = 0_u32, @buffer : Bytes = Bytes.empty)
     end
 
     # Returns `true` when the operation succeeded; an expired timer succeeds.
@@ -126,9 +155,22 @@ module Xev
       @raw == -Errno::ECANCELED.value
     end
 
+    # Returns `true` when the operation's *timeout* passed first; its errno
+    # is `Errno::ETIMEDOUT`.
+    def timed_out? : Bool
+      @raw == -Errno::ETIMEDOUT.value
+    end
+
     # Returns `true` when a read reached end of file or the peer closed.
     def eof? : Bool
       @eof
+    end
+
+    # Returns the bytes a read with a `BufferRing` received, or `nil` for
+    # other operations. The slice belongs to the ring and is only valid
+    # until the callback returns.
+    def buffer : Bytes?
+      @buffer if @flags & LibUring::IORING_CQE_F_BUFFER != 0
     end
 
     # Returns the operation's value: bytes transferred, the accepted socket,
@@ -179,15 +221,34 @@ module Xev
     getter op : Op = Op::Noop
     getter state : State = State::Dead
 
+    # :nodoc:
+    # Bits of `@bits`.
+    QUEUED        = 1_u16 << 0
+    POOLED        = 1_u16 << 1
+    MULTISHOT     = 1_u16 << 2
+    STOPPING      = 1_u16 << 3
+    LINKED        = 1_u16 << 4
+    OP_DONE       = 1_u16 << 5
+    TIMED_OUT     = 1_u16 << 6
+    ZEROCOPY      = 1_u16 << 7
+    NOTIF_PENDING = 1_u16 << 8
+    RING          = 1_u16 << 9
+    POLLING       = 1_u16 << 10
+    FAILED        = 1_u16 << 11
+    WIDE_ADDRESS  = 1_u16 << 12
+
+    # Bits that describe one submission; cleared each time it starts.
+    TRANSIENT = STOPPING | LINKED | OP_DONE | TIMED_OUT | NOTIF_PENDING | POLLING | FAILED
+
     # Typed declarations are laid out in order: small fields first, the
     # per-operation union last.
-    @queued : Bool = false
-    @pooled : Bool = false
+    @bits : UInt16 = 0
     @fd : Int32 = -1
     @flags : Int32 = 0
     @dup_fd : Int32 = -1
     @task_result : Int32 = 0
     @offset : Int64 = 0
+    @timeout : Int64 = 0
     @buffer : Bytes = Bytes.empty
     @callback : Callback = NOOP
 
@@ -203,17 +264,87 @@ module Xev
     # Returns the peer address of an accepted, connected or datagram
     # completion, or `nil` when the completion holds no IP address.
     def address : ::Socket::IPAddress?
+      socket_address.as?(::Socket::IPAddress)
+    end
+
+    # Returns the peer address of an accepted, connected or datagram
+    # completion as an IP or Unix address, or `nil` when it holds none.
+    def socket_address : ::Socket::Address?
       return unless @op.accept? || @op.connect? || @op.recvmsg? || @op.sendmsg?
       return if (@op.recvmsg? || @op.sendmsg?) && !message.null?
       ptr = addr_ptr
-      family = ptr.value.sa_family
-      return unless family == LibC::AF_INET || family == LibC::AF_INET6
-      ::Socket::IPAddress.from(ptr, addrlen)
+      capacity = @data.sock.name.null? || (@op.sendmsg? || @op.connect?) ? addrlen : sizeof(LibC::SockaddrStorage)
+      capacity = sizeof(LibC::SockaddrIn6) if @data.sock.name.null?
+      len = Math.min(addrlen, LibC::SocklenT.new(capacity))
+      return if len < sizeof(LibC::SaFamilyT)
+      case ptr.value.sa_family
+      when LibC::AF_INET, LibC::AF_INET6
+        ::Socket::IPAddress.from(ptr, len)
+      when LibC::AF_UNIX
+        ::Socket::UNIXAddress.from(ptr, len)
+      end
     end
 
-    protected property fd, buffer, offset, flags, callback, dup_fd, task_result, queued, pooled
+    # Returns the metadata a successful `Loop#stat` read, or `nil` for other
+    # operations.
+    def stat : Stat?
+      return unless @op.stat? && @state.dead? && @buffer.size >= sizeof(LibXev::Statx)
+      statx = @buffer.to_unsafe.as(LibXev::Statx*).value
+      Stat.new(statx) unless statx.stx_mask == 0
+    end
+
+    # Returns `true` when accepts and datagram receives of this completion
+    # keep room for Unix socket peer addresses; see `#wide_address=`.
+    def wide_address? : Bool
+      @bits & WIDE_ADDRESS != 0
+    end
+
+    # Makes `Loop#accept` and `Loop#recvmsg` on this completion keep room for
+    # a Unix socket peer path, at the cost of an allocation per operation;
+    # without it, `#socket_address` returns Unix peer paths cut to 26 bytes.
+    # `UNIX` watchers set it. It stays set across operations.
+    def wide_address=(value : Bool) : Bool
+      @bits = value ? @bits | WIDE_ADDRESS : @bits & ~WIDE_ADDRESS
+      value
+    end
+
+    # Returns the operation's timeout, or `nil` when it has none.
+    def timeout : Time::Span?
+      Time::Span.new(nanoseconds: @timeout) if @timeout > 0
+    end
+
+    protected property fd, buffer, offset, flags, callback, dup_fd, task_result
     protected property link, live_prev, live_next
     protected setter op, state
+
+    protected def timeout_ns : Int64
+      @timeout
+    end
+
+    {% for bit in %w(queued pooled multishot stopping linked op_done timed_out zerocopy notif_pending ring polling failed) %}
+      protected def {{bit.id}} : Bool
+        @bits & {{bit.upcase.id}} != 0
+      end
+
+      protected def {{bit.id}}=(value : Bool) : Bool
+        @bits = value ? @bits | {{bit.upcase.id}} : @bits & ~{{bit.upcase.id}}
+        value
+      end
+    {% end %}
+
+    protected def bits : UInt16
+      @bits
+    end
+
+    protected def clear_transient : Nil
+      @bits &= ~TRANSIENT
+    end
+
+    protected def timeout_ns=(timeout : Time::Span?) : Nil
+      ns = timeout ? timeout.total_nanoseconds.to_i64 : 0_i64
+      raise ArgumentError.new("timeout must be positive") if timeout && ns <= 0
+      @timeout = ns
+    end
 
     protected def addrlen : LibC::SocklenT
       @data.sock.addrlen
@@ -232,10 +363,17 @@ module Xev
       field(offsetof(LibXev::SockData, @addrlen)).as(LibC::SocklenT*)
     end
 
-    # Sets the address length to the inline capacity before the kernel
-    # writes a peer address.
+    # Sets the address length to the capacity of the address storage before
+    # the kernel writes a peer address.
     protected def expect_address : Nil
-      @data.sock.addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrIn6))
+      size = @data.sock.name.null? ? sizeof(LibC::SockaddrIn6) : sizeof(LibC::SockaddrStorage)
+      @data.sock.addrlen = LibC::SocklenT.new(size)
+    end
+
+    # Makes the kernel write the peer address into separate storage large
+    # enough for a Unix socket path.
+    protected def reserve_address : Nil
+      @data.sock.name = Pointer(LibC::SockaddrStorage).malloc.as(LibC::Sockaddr*)
     end
 
     protected def message : LibC::Msghdr*
@@ -295,6 +433,52 @@ module Xev
       end
     {% end %}
 
+    protected def fs : LibXev::FsData
+      @data.fs
+    end
+
+    protected def fs=(fs : LibXev::FsData) : LibXev::FsData
+      @data.fs = fs
+    end
+
+    protected def splice : LibXev::SpliceData
+      @data.splice
+    end
+
+    protected def splice=(splice : LibXev::SpliceData) : LibXev::SpliceData
+      @data.splice = splice
+    end
+
+    protected def buffer_ring : BufferRing?
+      return unless ring
+      ptr = @data.ring.ring
+      ptr.as(BufferRing) unless ptr.null?
+    end
+
+    protected def buffer_ring=(ring : BufferRing) : BufferRing
+      @data.ring.ring = ring.as(Void*)
+      @data.ring.bid = -1
+      ring
+    end
+
+    protected def buffer_id : Int32
+      @data.ring.bid
+    end
+
+    protected def buffer_id=(bid : Int32) : Int32
+      @data.ring.bid = bid
+    end
+
+    protected def task : Proc(Int32)
+      Proc(Int32).new(@data.work.fn, @data.work.closure)
+    end
+
+    protected def task=(task : Proc(Int32)) : Proc(Int32)
+      @data.work.fn = task.pointer
+      @data.work.closure = task.closure_data
+      task
+    end
+
     private def field(offset : Int) : Void*
       (pointerof(@data).as(UInt8*) + offset).as(Void*)
     end
@@ -310,6 +494,8 @@ module Xev
       @offset = offset
       @flags = flags
       @dup_fd = -1
+      @timeout = 0
+      @bits &= QUEUED | POOLED | WIDE_ADDRESS
       @data = LibXev::OpData.new
       self
     end
@@ -347,11 +533,25 @@ module Xev
       @data.sock.addrlen = @data.msg.msg.msg_namelen if @op.recvmsg? && message.null?
     end
 
+    # Takes a free buffer of the `BufferRing` for a read in user space.
+    # Returns `false` when the ring is empty.
+    protected def take_ring_buffer : Bool
+      return true if buffer_id >= 0
+      ring = buffer_ring.not_nil!
+      return false unless bid = ring.take
+      self.buffer_id = bid
+      @buffer = ring.slot(bid)
+      true
+    end
+
     # Performs the operation synchronously with a blocking or ready fd and
     # returns the kernel-convention result. Used by the epoll backend and the
     # thread pool.
     protected def perform : Int32
       fd = @dup_fd >= 0 ? @dup_fd : @fd
+      if ring && !take_ring_buffer
+        return -Errno::ENOBUFS.value
+      end
       ret = case @op
             when .accept?
               expect_address
@@ -372,7 +572,37 @@ module Xev
             when .close?    then LibC.close(fd).to_i64
             when .shutdown? then LibC.shutdown(fd, @flags).to_i64
             when .poll?     then @flags.to_i64
-            else                 0_i64
+            when .splice?
+              sp = @data.splice
+              off_in = @offset
+              off_out = sp.off_out
+              LibXev.splice(fd, off_in < 0 ? Pointer(Int64).null : pointerof(off_in),
+                sp.fd_out, off_out < 0 ? Pointer(Int64).null : pointerof(off_out),
+                sp.len, @flags.to_u32! | LibXev::SPLICE_F_NONBLOCK).to_i64
+            when .sendfile?
+              sp = @data.splice
+              off = @offset
+              LibXev.sendfile(sp.fd_out, fd, off < 0 ? Pointer(Int64).null : pointerof(off), sp.len).to_i64
+            when .open?
+              f = @data.fs
+              LibC.syscall(LibXev::SYS_OPENAT, fd, f.path, @flags, f.mode).to_i64
+            when .stat?
+              f = @data.fs
+              LibC.syscall(LibXev::SYS_STATX, fd, f.path, @flags, f.mode, @buffer.to_unsafe).to_i64
+            when .fsync?
+              (@flags & LibUring::IORING_FSYNC_DATASYNC != 0 ? LibC.fdatasync(fd) : LibC.fsync(fd)).to_i64
+            when .rename?
+              f = @data.fs
+              LibC.syscall(LibXev::SYS_RENAMEAT2, fd, f.path, f.dirfd2, f.path2, @flags).to_i64
+            when .unlink?
+              f = @data.fs
+              LibC.syscall(LibXev::SYS_UNLINKAT, fd, f.path, @flags).to_i64
+            when .mkdir?
+              f = @data.fs
+              LibC.syscall(LibXev::SYS_MKDIRAT, fd, f.path, f.mode).to_i64
+            when .work?
+              return task.call
+            else 0_i64
             end
       ret < 0 ? -Errno.value.value : ret.clamp(0_i64, Int32::MAX.to_i64).to_i32
     end

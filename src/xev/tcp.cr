@@ -11,6 +11,8 @@ module Xev
   # ```
   class TCP
     include Ops
+    include SocketOptions
+    include TCPOptions
 
     getter fd : Int32
 
@@ -51,8 +53,12 @@ module Xev
 
     # Accepts one connection; *block* receives the client or the `Error`.
     # `Completion#address` returns the peer.
-    def accept(loop : Loop, c : Completion, &block : Loop, Completion, TCP | Error -> Action?) : Nil
-      loop.accept(c, @fd) do |l, comp, r|
+    #
+    # With *multishot*, one submission keeps accepting: *block* runs for
+    # every connection while it returns `Action::Rearm`. io_uring on Linux
+    # 5.19 or later does this in the kernel; elsewhere the loop rearms.
+    def accept(loop : Loop, c : Completion, multishot : Bool = false, &block : Loop, Completion, TCP | Error -> Action?) : Nil
+      loop.accept(c, @fd, multishot: multishot) do |l, comp, r|
         block.call(l, comp, (error = r.error) ? error : TCP.new(r.raw))
       end
     end

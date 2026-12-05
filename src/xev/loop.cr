@@ -46,13 +46,24 @@ module Xev
     # :nodoc:
     getter delivered : UInt64 = 0
 
+    # Prepare, check and idle hooks; see `#prepare`.
+    @prepare_hooks = [] of Completion
+    @check_hooks = [] of Completion
+    @idle_hooks = [] of Completion
+    # Active hooks that do not keep the loop running.
+    @passive = 0
+    @buffer_groups : UInt16 = 0
+
     # Creates a loop on *backend*.
     #
-    # *entries* sizes the io_uring submission ring. *thread_pool* runs
-    # regular-file operations under epoll. Raises `RuntimeError` when
+    # *entries* sizes the io_uring submission ring and *setup* asks for
+    # optional io_uring features; see `UringSetup`. *thread_pool* runs
+    # blocking work: regular-file operations under epoll, and operations the
+    # kernel has no io_uring opcode for. Raises `RuntimeError` when
     # `BackendKind::IoUring` is requested but unavailable.
-    def initialize(backend : BackendKind = :auto, entries : Int32 = 256, thread_pool : ThreadPool = ThreadPool.default)
-      impl = (Backend::Uring.open(entries) unless backend.epoll?)
+    def initialize(backend : BackendKind = :auto, entries : Int32 = 256, thread_pool : ThreadPool = ThreadPool.default,
+                   setup : UringSetup = UringSetup::None)
+      impl = (Backend::Uring.open(entries, thread_pool, setup) unless backend.epoll?)
       if impl
         @backend = BackendKind::IoUring
       elsif backend.io_uring?
@@ -65,6 +76,11 @@ module Xev
       update_now
     end
 
+    # Returns the io_uring setup flags in effect; `UringSetup::None` on epoll.
+    def uring_setup : UringSetup
+      @impl.as?(Backend::Uring).try(&.setup) || UringSetup::None
+    end
+
     # Runs completions according to *mode*.
     #
     # Raises `RuntimeError` when called from inside a callback of this loop
@@ -75,10 +91,14 @@ module Xev
       @in_run = true
       begin
         loop do
-          break if @stopped || @closed || @active == 0
+          break if @stopped || @closed || @active == @passive
           before = @delivered
           update_now
-          @impl.tick(self, !mode.no_wait?)
+          run_hooks(@idle_hooks)
+          run_hooks(@prepare_hooks)
+          break if @stopped || @closed || @active == @passive
+          @impl.tick(self, !mode.no_wait? && @idle_hooks.empty?)
+          run_hooks(@check_hooks)
           break if mode.no_wait? || (mode.once? && @delivered != before)
         end
       ensure
@@ -136,10 +156,60 @@ module Xev
 
     private def submit(c : Completion) : Nil
       raise ArgumentError.new("completion is already active") unless c.state.dead?
-      c.state = State::Adding
+      c.clear_transient
       @active += 1
       @live.add(c)
-      @impl.submit(c)
+      if c.op.hook?
+        c.state = State::Active
+        hooks(c.op) << c
+        @passive += 1 unless c.op.idle?
+      else
+        c.state = State::Adding
+        @impl.submit(c)
+      end
+    end
+
+    # Applies *timeout* to *c* and submits it.
+    private def start(c : Completion, timeout : Time::Span?) : Nil
+      c.timeout_ns = timeout if timeout
+      add(c)
+    end
+
+    private def check_multishot(multishot : Bool, timeout : Time::Span?) : Nil
+      raise ArgumentError.new("multishot operations take no timeout") if multishot && timeout
+    end
+
+    private def fs_data(path : String, path2 : UInt8* = Pointer(UInt8).null, dirfd2 : Int32 = 0, mode : UInt32 = 0) : LibXev::FsData
+      path.check_no_null_byte
+      LibXev::FsData.new(path: path.to_unsafe, path2: path2, dirfd2: dirfd2, mode: mode)
+    end
+
+    private def hooks(op : Op) : Array(Completion)
+      case op
+      when .prepare? then @prepare_hooks
+      when .check?   then @check_hooks
+      else                @idle_hooks
+      end
+    end
+
+    # Runs the callbacks of *list*, dropping hooks that do not rearm.
+    private def run_hooks(list : Array(Completion)) : Nil
+      return if list.empty?
+      list.dup.each do |c|
+        next unless c.state.active? && list.includes?(c)
+        @delivered &+= 1 if c.op.idle?
+        action = c.callback.call(self, c, Result.new(c.op, 0))
+        remove_hook(c) unless action == Action::Rearm || !c.state.active?
+        break if @closed
+      end
+    end
+
+    private def remove_hook(c : Completion) : Nil
+      return unless hooks(c.op).delete(c)
+      c.state = State::Dead
+      @active -= 1
+      @passive -= 1 unless c.op.idle?
+      @live.remove(c)
     end
 
     # Runs *block* on the next tick without doing I/O.
@@ -148,82 +218,138 @@ module Xev
     end
 
     # Reads from *fd* at its current position into *buffer*.
-    def read(c : Completion, fd : Int32, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
-      add(c.prepare(Op::Read, block, fd, buffer))
+    #
+    # Operations that wait on a descriptor take a *timeout*: when it elapses
+    # first, the operation stops and fails with `Errno::ETIMEDOUT`
+    # (`Result#timed_out?`). Work the thread pool already runs cannot be
+    # interrupted and ignores it.
+    def read(c : Completion, fd : Int32, buffer : Bytes, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      start(c.prepare(Op::Read, block, fd, buffer), timeout)
+    end
+
+    # Reads from *fd* at its current position into a buffer picked from
+    # *ring* once data is there; `Result#buffer` holds the bytes read.
+    def read(c : Completion, fd : Int32, ring : BufferRing, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Read, block, fd)
+      c.ring = true
+      c.buffer_ring = ring
+      start(c, timeout)
     end
 
     # Reads from *fd* at *offset* into *buffer*.
-    def pread(c : Completion, fd : Int32, buffer : Bytes, offset : Int64, &block : Loop, Completion, Result -> Action?) : Nil
-      add(c.prepare(Op::Pread, block, fd, buffer, offset))
+    def pread(c : Completion, fd : Int32, buffer : Bytes, offset : Int64, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      start(c.prepare(Op::Pread, block, fd, buffer, offset), timeout)
     end
 
     # Writes *buffer* to *fd* at its current position.
-    def write(c : Completion, fd : Int32, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
-      add(c.prepare(Op::Write, block, fd, buffer))
+    def write(c : Completion, fd : Int32, buffer : Bytes, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      start(c.prepare(Op::Write, block, fd, buffer), timeout)
     end
 
     # Writes *buffer* to *fd* at *offset*.
-    def pwrite(c : Completion, fd : Int32, buffer : Bytes, offset : Int64, &block : Loop, Completion, Result -> Action?) : Nil
-      add(c.prepare(Op::Pwrite, block, fd, buffer, offset))
+    def pwrite(c : Completion, fd : Int32, buffer : Bytes, offset : Int64, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      start(c.prepare(Op::Pwrite, block, fd, buffer, offset), timeout)
     end
 
     # Receives from socket *fd* into *buffer* with recv(2) *flags*.
-    def recv(c : Completion, fd : Int32, buffer : Bytes, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
-      add(c.prepare(Op::Recv, block, fd, buffer, flags: flags))
+    def recv(c : Completion, fd : Int32, buffer : Bytes, flags : Int32 = 0, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      start(c.prepare(Op::Recv, block, fd, buffer, flags: flags), timeout)
+    end
+
+    # Receives from socket *fd* into a buffer picked from *ring* once data is
+    # there; `Result#buffer` holds the bytes received.
+    #
+    # With *multishot* on io_uring (Linux 6.0), one submission keeps
+    # receiving: the callback runs for every chunk while the completion stays
+    # active, as long as it returns `Action::Rearm`. Elsewhere a rearm
+    # resubmits, so the callback sees the same sequence of results.
+    # *multishot* excludes *timeout*.
+    def recv(c : Completion, fd : Int32, ring : BufferRing, flags : Int32 = 0, multishot : Bool = false, timeout : Time::Span? = nil,
+             &block : Loop, Completion, Result -> Action?) : Nil
+      check_multishot(multishot, timeout)
+      c.prepare(Op::Recv, block, fd, flags: flags)
+      c.ring = true
+      c.buffer_ring = ring
+      c.multishot = multishot && @backend.io_uring?
+      start(c, timeout)
     end
 
     # Sends *buffer* on socket *fd* with send(2) *flags*; never raises SIGPIPE.
-    def send(c : Completion, fd : Int32, buffer : Bytes, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
-      add(c.prepare(Op::Send, block, fd, buffer, flags: flags))
+    #
+    # With *zerocopy* on io_uring (Linux 6.0), the kernel sends straight from
+    # *buffer* instead of copying it; the callback runs once the kernel let go
+    # of it. This pays off for buffers of several kilobytes. Elsewhere it is
+    # a regular send.
+    def send(c : Completion, fd : Int32, buffer : Bytes, flags : Int32 = 0, zerocopy : Bool = false, timeout : Time::Span? = nil,
+             &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Send, block, fd, buffer, flags: flags)
+      c.zerocopy = zerocopy && @backend.io_uring?
+      start(c, timeout)
     end
 
     # Receives one datagram from *fd* into *buffer*; `Completion#address`
-    # returns its sender.
-    def recvmsg(c : Completion, fd : Int32, buffer : Bytes, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
-      add(c.prepare(Op::Recvmsg, block, fd, buffer, flags: flags))
+    # returns its sender, `Completion#socket_address` also Unix senders.
+    def recvmsg(c : Completion, fd : Int32, buffer : Bytes, flags : Int32 = 0, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Recvmsg, block, fd, buffer, flags: flags)
+      c.reserve_address if c.wide_address?
+      start(c, timeout)
     end
 
     # Sends *buffer* as one datagram on *fd* to *address*.
-    def sendmsg(c : Completion, fd : Int32, buffer : Bytes, address : ::Socket::Address, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
+    def sendmsg(c : Completion, fd : Int32, buffer : Bytes, address : ::Socket::Address, flags : Int32 = 0, timeout : Time::Span? = nil,
+                &block : Loop, Completion, Result -> Action?) : Nil
       c.prepare(Op::Sendmsg, block, fd, buffer, flags: flags)
       c.store_address(address)
-      add(c)
+      start(c, timeout)
     end
 
     # Receives into the caller's *message*, which may hold several buffers,
     # an address and a control buffer. *message* must stay valid until the
     # callback runs; the kernel updates its lengths and `msg_flags`.
-    def recvmsg(c : Completion, fd : Int32, message : LibC::Msghdr*, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
+    def recvmsg(c : Completion, fd : Int32, message : LibC::Msghdr*, flags : Int32 = 0, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
       c.prepare(Op::Recvmsg, block, fd, flags: flags)
       c.message = message
-      add(c)
+      start(c, timeout)
     end
 
     # Sends the caller's *message*, which may hold several buffers, an
     # address and control messages such as `SCM_RIGHTS`. *message* must stay
     # valid until the callback runs.
-    def sendmsg(c : Completion, fd : Int32, message : LibC::Msghdr*, flags : Int32 = 0, &block : Loop, Completion, Result -> Action?) : Nil
+    def sendmsg(c : Completion, fd : Int32, message : LibC::Msghdr*, flags : Int32 = 0, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
       c.prepare(Op::Sendmsg, block, fd, flags: flags)
       c.message = message
-      add(c)
+      start(c, timeout)
     end
 
     # Accepts a connection on listening socket *fd*; `Result#value` returns
-    # the new non-blocking socket and `Completion#address` its peer.
-    def accept(c : Completion, fd : Int32, &block : Loop, Completion, Result -> Action?) : Nil
-      add(c.prepare(Op::Accept, block, fd, flags: LibC::SOCK_CLOEXEC | LibC::SOCK_NONBLOCK))
+    # the new non-blocking socket and `Completion#socket_address` its peer.
+    #
+    # With *multishot* on io_uring (Linux 5.19), one submission keeps
+    # accepting: the callback runs for every connection while the completion
+    # stays active, as long as it returns `Action::Rearm`. Elsewhere a rearm
+    # resubmits, so the callback sees the same results. *multishot* excludes
+    # *timeout*.
+    def accept(c : Completion, fd : Int32, multishot : Bool = false, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      check_multishot(multishot, timeout)
+      c.prepare(Op::Accept, block, fd, flags: LibC::SOCK_CLOEXEC | LibC::SOCK_NONBLOCK)
+      c.reserve_address if c.wide_address?
+      c.multishot = multishot && @backend.io_uring?
+      start(c, timeout)
     end
 
     # Connects non-blocking socket *fd* to *address*.
-    def connect(c : Completion, fd : Int32, address : ::Socket::Address, &block : Loop, Completion, Result -> Action?) : Nil
+    def connect(c : Completion, fd : Int32, address : ::Socket::Address, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
       c.prepare(Op::Connect, block, fd)
       c.store_address(address)
-      add(c)
+      start(c, timeout)
     end
 
-    # Closes *fd*.
+    # Closes *fd*, dropping it from the fixed file table first; see
+    # `#register_fd`.
     def close(c : Completion, fd : Int32, &block : Loop, Completion, Result -> Action?) : Nil
-      add(c.prepare(Op::Close, block, fd))
+      c.prepare(Op::Close, block, fd)
+      @impl.unregister_fd(fd)
+      add(c)
     end
 
     # Shuts down *how* of socket *fd*.
@@ -233,8 +359,128 @@ module Xev
 
     # Waits until *fd* reports *events*; `Result#value` holds the
     # `PollEvents` that fired.
-    def poll(c : Completion, fd : Int32, events : PollEvents = :in, &block : Loop, Completion, Result -> Action?) : Nil
-      add(c.prepare(Op::Poll, block, fd, flags: events.value))
+    def poll(c : Completion, fd : Int32, events : PollEvents = :in, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      start(c.prepare(Op::Poll, block, fd, flags: events.value), timeout)
+    end
+
+    # Moves up to *length* bytes from *fd_in* to *fd_out*, one of which must
+    # be a pipe, without copying them to user space; see splice(2).
+    # `Result#value` returns the bytes moved. An offset of `-1` uses and
+    # advances the descriptor's position; pipes need `-1`.
+    def splice(c : Completion, fd_in : Int32, fd_out : Int32, length : Int32, offset_in : Int64 = -1, offset_out : Int64 = -1,
+               timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      raise ArgumentError.new("negative length") if length < 0
+      c.prepare(Op::Splice, block, fd_in, offset: offset_in)
+      c.splice = LibXev::SpliceData.new(fd_out: fd_out, len: length.to_u32, off_out: offset_out)
+      start(c, timeout)
+    end
+
+    # Sends up to *length* bytes of file *fd_in* from *offset* on socket
+    # *fd_out* without copying them to user space; see sendfile(2).
+    # `Result#value` returns the bytes sent. An *offset* of `-1` uses and
+    # advances the file position.
+    def sendfile(c : Completion, fd_out : Int32, fd_in : Int32, length : Int32, offset : Int64 = -1,
+                 timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+      raise ArgumentError.new("negative length") if length < 0
+      c.prepare(Op::Sendfile, block, fd_in, offset: offset)
+      c.splice = LibXev::SpliceData.new(fd_out: fd_out, len: length.to_u32, off_out: -1_i64)
+      start(c, timeout)
+    end
+
+    # Opens *path*, relative to directory *dir* unless absolute, with open(2)
+    # *flags* and *mode*; `Result#value` returns the new descriptor, which is
+    # close-on-exec.
+    #
+    # File-system operations run as io_uring opcodes when the kernel has
+    # them, else on the thread pool. *path* must stay unchanged until the
+    # callback runs.
+    def open(c : Completion, path : String, flags : Int32 = LibC::O_RDONLY, mode : Int32 = 0o644, dir : Int32 = LibXev::AT_FDCWD,
+             &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Open, block, dir, flags: flags | LibC::O_CLOEXEC)
+      c.fs = fs_data(path, mode: mode.to_u32)
+      add(c)
+    end
+
+    # Reads the metadata of *path*, relative to directory *dir* unless
+    # absolute; `Completion#stat` returns it once the callback runs. Symbolic
+    # links are followed unless *follow_symlinks* is `false`.
+    def stat(c : Completion, path : String, follow_symlinks : Bool = true, dir : Int32 = LibXev::AT_FDCWD,
+             &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Stat, block, dir, Bytes.new(sizeof(LibXev::Statx)),
+        flags: follow_symlinks ? 0 : LibXev::AT_SYMLINK_NOFOLLOW)
+      c.fs = fs_data(path, mode: LibXev::STATX_BASIC_STATS | LibXev::STATX_BTIME)
+      add(c)
+    end
+
+    # Reads the metadata of open descriptor *fd*; see `#stat`.
+    def fstat(c : Completion, fd : Int32, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Stat, block, fd, Bytes.new(sizeof(LibXev::Statx)), flags: LibXev::AT_EMPTY_PATH)
+      c.fs = fs_data("", mode: LibXev::STATX_BASIC_STATS | LibXev::STATX_BTIME)
+      add(c)
+    end
+
+    # Flushes *fd* to storage; only its data and the metadata needed to read
+    # it back when *datasync*.
+    def fsync(c : Completion, fd : Int32, datasync : Bool = false, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Fsync, block, fd, flags: datasync ? LibUring::IORING_FSYNC_DATASYNC.to_i32 : 0))
+    end
+
+    # Renames *from* to *to*, both relative to directory *dir* unless
+    # absolute, replacing *to* if it exists.
+    def rename(c : Completion, from : String, to : String, dir : Int32 = LibXev::AT_FDCWD, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Rename, block, dir)
+      to.check_no_null_byte
+      c.fs = fs_data(from, path2: to.to_unsafe, dirfd2: dir)
+      add(c)
+    end
+
+    # Removes file *path*, or empty directory *path* when *directory*,
+    # relative to directory *dir* unless absolute.
+    def unlink(c : Completion, path : String, directory : Bool = false, dir : Int32 = LibXev::AT_FDCWD,
+               &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Unlink, block, dir, flags: directory ? LibXev::AT_REMOVEDIR : 0)
+      c.fs = fs_data(path)
+      add(c)
+    end
+
+    # Creates directory *path* with *mode*, relative to directory *dir*
+    # unless absolute.
+    def mkdir(c : Completion, path : String, mode : Int32 = 0o777, dir : Int32 = LibXev::AT_FDCWD,
+              &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Mkdir, block, dir)
+      c.fs = fs_data(path, mode: mode.to_u32)
+      add(c)
+    end
+
+    # Runs *task* on the loop's thread pool; `Result#value` returns what it
+    # returned, negative errno values being errors. *task* must not touch the
+    # loop.
+    def work(c : Completion, task : -> Int32, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Work, block)
+      c.task = task
+      add(c)
+    end
+
+    # Runs *block* on every iteration of `#run`, before it waits for I/O.
+    #
+    # Hooks stay active while their callback returns `Action::Rearm`; stop
+    # them early with `#delete`, not `#cancel`. Prepare and check hooks do
+    # not keep `#run` going on their own.
+    def prepare(c : Completion, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Prepare, block))
+    end
+
+    # Runs *block* on every iteration of `#run`, after the callbacks of the
+    # I/O it waited for. See `#prepare`.
+    def check(c : Completion, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Check, block))
+    end
+
+    # Runs *block* on every iteration of `#run`, before the prepare hooks.
+    # While an idle hook is active the loop polls for I/O without waiting,
+    # and keeps running. See `#prepare`.
+    def idle(c : Completion, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Idle, block))
     end
 
     # Fires *block* once *after* has elapsed since `#now`.
@@ -275,6 +521,7 @@ module Xev
     # receives the cancel's own result: failure means *target* already
     # finished or cannot be interrupted.
     def cancel(target : Completion, c : Completion, &block : Loop, Completion, Result -> Action?) : Nil
+      raise ArgumentError.new("hooks stop with Loop#delete") if target.op.hook? && !target.state.dead?
       c.prepare(Op::Cancel, block)
       c.target = target
       add(c)
@@ -286,8 +533,17 @@ module Xev
     # reuse it once `Completion#state` is `State::Dead`.
     def delete(c : Completion) : Nil
       return if c.state.dead?
+      if c.op.hook?
+        remove_hook(c)
+        return
+      end
       c.reset = nil if c.op.timer?
       if c.state.adding? || @impl.delete(c)
+        if (ring = c.buffer_ring) && (bid = c.buffer_id) >= 0
+          c.buffer_id = -1
+          ring.recycle(bid)
+        end
+        @impl.finish(c) if c.timeout_ns > 0
         c.state = State::Dead
         @active -= 1
         @live.remove(c)
@@ -297,6 +553,54 @@ module Xev
         cancel.target = c
         submit(cancel)
       end
+    end
+
+    # Adds *fd* to io_uring's fixed file table, which saves the kernel a file
+    # table lookup and reference count per operation on it. Returns `false`
+    # on epoll or when the table is full (1024 descriptors).
+    #
+    # Operations on *fd* then use the table transparently. `#close` with a
+    # completion drops it; call `#unregister_fd` before closing *fd* any
+    # other way, as the table keeps the file open.
+    def register_fd(fd : Int32) : Bool
+      check_open
+      @impl.register_fd(fd)
+    end
+
+    # Drops *fd* from the fixed file table; returns `false` when it was not
+    # in it.
+    def unregister_fd(fd : Int32) : Bool
+      @impl.unregister_fd(fd)
+    end
+
+    # Registers *buffers* with io_uring, replacing earlier ones, so reads and
+    # writes on a slice of one skip mapping its pages on every operation.
+    # Returns `false` on epoll or when the kernel refuses, for instance past
+    # the locked memory limit. *buffers* must stay allocated until
+    # `#unregister_buffers` or `#close`.
+    def register_buffers(buffers : Array(Bytes)) : Bool
+      check_open
+      @impl.register_buffers(buffers)
+    end
+
+    # Drops the buffers `#register_buffers` registered.
+    def unregister_buffers : Nil
+      @impl.unregister_buffers
+    end
+
+    protected def next_buffer_group : UInt16
+      check_open
+      group = @buffer_groups
+      @buffer_groups &+= 1
+      group
+    end
+
+    protected def register_buffer_ring(ring : BufferRing) : Bool
+      @impl.register_buffer_ring(ring)
+    end
+
+    protected def unregister_buffer_ring(ring : BufferRing) : Nil
+      @impl.unregister_buffer_ring(ring)
     end
 
     # :nodoc:
@@ -324,10 +628,10 @@ module Xev
     end
 
     # :nodoc:
-    # Finishes *c* with the kernel-convention result *res* and runs its
-    # callback. Called by the backends.
-    def complete(c : Completion, res : Int32) : Nil
-      add(c) if deliver(c, res)
+    # Finishes *c* with the kernel-convention result *res* and the io_uring
+    # CQE *flags*, and runs its callback. Called by the backends.
+    def complete(c : Completion, res : Int32, flags : UInt32 = 0_u32) : Nil
+      add(c) if deliver(c, res, flags)
     end
 
     # :nodoc:
@@ -335,20 +639,40 @@ module Xev
     # resubmitted. Returns `true` in that case; the epoll backend then keeps
     # the fd registered.
     def complete_rearmed(c : Completion, res : Int32) : Bool
-      return false unless deliver(c, res)
+      return false unless deliver(c, res, 0_u32)
       c.state = State::Active
       @active += 1
       @live.add(c)
       true
     end
 
-    # Runs the callback of *c*; returns `true` when it asked to rearm and
-    # *c* was not resubmitted in the meantime.
-    private def deliver(c : Completion, res : Int32) : Bool
+    # :nodoc:
+    # Runs the callback of multishot *c* for one result while it stays
+    # active. Returns `true` when the callback asked for more.
+    def complete_more(c : Completion, res : Int32, flags : UInt32) : Bool
+      return false if @closed
+      action = invoke(c, res, flags)
+      action == Action::Rearm && c.state.active? && !@closed
+    end
+
+    # :nodoc:
+    # Retires multishot *c*, which the callback stopped, without a callback.
+    def complete_stopped(c : Completion) : Nil
       c.state = State::Dead
       @active -= 1
       @live.remove(c)
-      return false if @closed
+    end
+
+    # Runs the callback of *c*; returns `true` when it asked to rearm and
+    # *c* was not resubmitted in the meantime.
+    private def deliver(c : Completion, res : Int32, flags : UInt32) : Bool
+      c.state = State::Dead
+      @active -= 1
+      @live.remove(c)
+      if @closed
+        recycle(c, flags)
+        return false
+      end
 
       op = c.op
       if op.timer? && (reset = c.reset)
@@ -358,15 +682,52 @@ module Xev
         return false
       end
       if res == -Errno::EINTR.value && !op.timer? && !op.cancel? && !op.close?
+        recycle(c, flags)
         add(c)
         return false
       end
 
-      @delivered &+= 1
-      c.finish_msg
-      eof = op.reads? && res == 0 && !c.buffer.empty?
-      action = c.callback.call(self, c, Result.new(op, res, eof))
+      action = invoke(c, res, flags)
       action == Action::Rearm && c.state.dead?
+    end
+
+    # Runs the callback of *c* with the result *res*.
+    private def invoke(c : Completion, res : Int32, flags : UInt32) : Action?
+      @delivered &+= 1
+      @impl.finish(c) if c.timeout_ns > 0
+      c.finish_msg
+      op = c.op
+      ring = c.buffer_ring
+      unless ring
+        eof = op.reads? && res == 0 && !c.buffer.empty?
+        return c.callback.call(self, c, Result.new(op, res, eof, flags))
+      end
+
+      # The kernel reports the buffer it picked in *flags*; a buffer taken in
+      # user space is reported the same way.
+      bid = -1
+      if flags & LibUring::IORING_CQE_F_BUFFER != 0
+        bid = (flags >> LibUring::IORING_CQE_BUFFER_SHIFT).to_i32
+      elsif (bid = c.buffer_id) >= 0
+        flags |= LibUring::IORING_CQE_F_BUFFER | (bid.to_u32 << LibUring::IORING_CQE_BUFFER_SHIFT)
+      end
+      c.buffer_id = -1
+      c.buffer = Bytes.empty
+      data = bid >= 0 && res > 0 ? ring.slot(bid)[0, res] : Bytes.empty
+      begin
+        c.callback.call(self, c, Result.new(op, res, res == 0, flags, data))
+      ensure
+        ring.recycle(bid) if bid >= 0
+      end
+    end
+
+    # Returns the ring buffer *c* holds without running its callback.
+    private def recycle(c : Completion, flags : UInt32) : Nil
+      return unless ring = c.buffer_ring
+      bid = flags & LibUring::IORING_CQE_F_BUFFER != 0 ? (flags >> LibUring::IORING_CQE_BUFFER_SHIFT).to_i32 : c.buffer_id
+      c.buffer_id = -1
+      c.buffer = Bytes.empty
+      ring.recycle(bid) if bid >= 0
     end
 
     private def deadline(after : Time::Span) : LibUring::KernelTimespec

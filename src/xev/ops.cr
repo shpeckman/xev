@@ -43,11 +43,13 @@ module Xev
       {% end %}
     end
 
-    # Defines `Runner` method *name* awaiting `Loop#name`.
-    macro await_op(name, having = nil)
+    # Defines `Runner` method *name* awaiting `Loop#name`; arguments named in
+    # *skip* keep their defaults.
+    macro await_op(name, having = nil, skip = [] of Nil)
+      {% skipped = skip.map(&.id.stringify) %}
       {% for m in ::Xev::Loop.methods.select { |op| op.name == name.id && op.block_arg && op.args.any? { |a| a.name.stringify == "c" } && (having.nil? || op.args.any? { |a| a.name == having.id }) } %}
-        def {{name.id}}({{m.args.reject { |a| a.name.stringify == "c" }.splat}}) : Result
-          await { |xev_loop, xev_c, xev_cb| xev_loop.{{name.id}}({{m.args.map { |a| a.name.stringify == "c" ? "xev_c".id : a.internal_name }.splat}}, &xev_cb) }
+        def {{name.id}}({{m.args.reject { |a| a.name.stringify == "c" || skipped.includes?(a.name.stringify) }.splat}}) : Result
+          await { |xev_loop, xev_c, xev_cb| xev_loop.{{name.id}}({{m.args.map { |a| a.name.stringify == "c" ? "xev_c".id : (skipped.includes?(a.name.stringify) ? a.default_value : a.internal_name) }.splat}}, &xev_cb) }
         end
       {% end %}
     end

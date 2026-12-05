@@ -98,10 +98,32 @@ Buffers must stay untouched until the callback runs.
 | `#eof?`            | A read returned 0 bytes into a non-empty buffer.                                                                  |
 | `#errno`, `#error` | Failure as `Errno` or `Xev::Error`.                                                                               |
 | `#canceled?`       | The operation was canceled.                                                                                       |
+| `#timed_out?`      | The operation's *timeout* passed first (`Errno::ETIMEDOUT`).                                                      |
+| `#buffer`          | For operations on a `BufferRing`: the filled part of the buffer the kernel picked.                                |
 | `#trigger`         | For timers: `Expiration`, `Cancel` or `Failure`.                                                                  |
 
-`Completion#address` returns the peer address after `accept`, `connect`,
-`recvmsg` and `sendmsg`.
+`Completion#socket_address` returns the peer address after `accept`,
+`connect`, `recvmsg` and `sendmsg` (a `Socket::IPAddress` or a
+`Socket::UNIXAddress`); `Completion#address` returns it only when it is an IP
+address. `Completion#stat` returns the `Xev::Stat` of a finished `stat` or
+`fstat`.
+
+### Timeouts
+
+The I/O operations (`read`, `write`, `recv`, `send`, `accept`, `connect`,
+`poll`, and the rest) take an optional *timeout*. When it passes first, the
+operation is canceled and the callback sees `Result#timed_out?`. The timeout
+starts again on every rearm.
+
+```crystal
+loop.read(c, fd, buffer, timeout: 5.seconds) do |_, _, r|
+  puts "idle client" if r.timed_out?
+  nil
+end
+```
+
+io_uring links an `IORING_OP_LINK_TIMEOUT` to the operation; epoll keeps a
+deadline heap next to its timers.
 
 ### Timers
 
@@ -121,11 +143,14 @@ alive until the timer fires. `cancel(target, c)` finishes *target* with
 
 | Type           | Operations                                                                                                                                    |
 |----------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
-| `Xev::TCP`     | `.new(address)`, `#bind`, `#listen`, `#local_address`, `#accept` (yields `TCP | Error`), `#connect`, `#read` and `#write` (optional recv/send *flags*), `#queue_write`, `#poll`, `#shutdown`, `#close` |
+| `Xev::TCP`     | `.new(address)`, `#bind`, `#listen`, `#local_address`, `#accept` (yields `TCP | Error`; optional *multishot*), `#connect`, `#read` and `#write` (optional recv/send *flags*), `#queue_write`, `#poll`, `#shutdown`, `#close` |
 | `Xev::UDP`     | `.new(address)`, `#bind`, `#local_address`, `#read` (sender in `Completion#address`), `#write(…, address)`, `#close`                          |
+| `Xev::UNIX`    | `.new(type = :stream)`, `.pair`, `#bind(path)`, `#listen`, `#local_address`, `#accept`, `#connect(path)`, `#read`, `#write`, `#recv_from` and `#send_to(…, path)` for datagrams, `#queue_write`, `#close` |
 | `Xev::File`    | `.new(io)`, `.new(fd)`, `#read`, `#pread`, `#write`, `#pwrite`, `#queue_write`, `#queue_pwrite`, `#poll`, `#close` |
 | `Xev::Async`   | `#notify` from any thread, `#wait` on the loop thread, `#close`                                                                               |
 | `Xev::Process` | `.new(process)`, `.new(pid)`, `#wait` (yields `::Process::Status | Error`), `#close`                                                          |
+| `Xev::Signal`  | `.new(signal)`, `#wait` (yields the number of deliveries since the last wait, or `Error`), `#close`                                           |
+| `Xev::Inotify` | `.new`, `#add(path, events)` (returns the watch descriptor), `#remove(wd)`, `#wait` (yields `Array(Inotify::Event) | Error`), `#close`        |
 
 ```crystal
 server = Xev::TCP.new(Socket::IPAddress.new("127.0.0.1", 3131))
@@ -138,6 +163,89 @@ end
 ```
 
 See `examples/` for a timer and a TCP echo server.
+
+`Xev::Signal` installs its own handler, which writes to an eventfd per
+watcher, so signals reach the loop even while `Loop#run` blocks the thread.
+Several watchers may watch one signal; the previous handler comes back when
+the last one closes. `SIGCHLD`, `SIGSEGV`, `SIGBUS`, `SIGKILL` and `SIGSTOP`
+belong to Crystal's runtime or the kernel and raise `ArgumentError`.
+
+#### Socket options
+
+`TCP`, `UDP` and `UNIX` have `#set_option` and `#get_option` for any integer
+option, and setters for the common ones:
+
+| Watchers            | Options                                                                                                                  |
+|---------------------|--------------------------------------------------------------------------------------------------------------------------|
+| all                 | `reuse_port=`, `send_buffer_size=`, `recv_buffer_size=`, `ipv6_only=` (IPv6 sockets)                                     |
+| `TCP`               | `tcp_nodelay=`, `keepalive=`, `keepalive(idle, interval, count)`                                                         |
+| `UDP`               | `broadcast=`, `join_group(group, interface)`, `leave_group`, `multicast_interface=`, `multicast_loopback=`, `multicast_hops=` |
+
+Interfaces are an index or a name such as `"eth0"`. The flags and buffer
+sizes have getters too (`tcp_nodelay?`, `send_buffer_size`, and so on).
+
+### File system
+
+`open`, `stat`, `fstat`, `fsync`, `rename`, `unlink` and `mkdir` take paths
+relative to the working directory, or to the directory fd *dir*.
+`open` yields the new fd in `Result#value`; `stat` and `fstat` leave the
+result in `Completion#stat`.
+
+```crystal
+loop.stat(c, "config.yml") do |_, c, r|
+  if stat = c.stat
+    puts stat.size, stat.modification_time
+  else
+    puts r.errno
+  end
+  nil
+end
+```
+
+`splice(c, fd_in, fd_out, length)` moves data between fds where one end is a
+pipe; `sendfile(c, socket, file, length)` sends part of a file. Both take
+optional offsets and return the bytes moved.
+
+io_uring runs these natively when the kernel has the opcode; otherwise, and
+on epoll, they run on the thread pool.
+
+### Hooks
+
+`prepare` runs its block before each tick waits for I/O and `check` after
+it, while they return `Action::Rearm`; neither keeps the loop alive. `idle`
+runs before each tick too, but keeps the loop running and stops it from
+waiting, so return `nil` once the idle work is done. Remove a hook with
+`Loop#delete`; `cancel` refuses hooks.
+
+### io_uring features
+
+These fall back to equivalent work on epoll or older kernels, so code that
+uses them runs everywhere.
+
+- **Multishot** — `accept(…, multishot: true)` (Linux 5.19) and
+  `recv(…, ring, multishot: true)` (Linux 6.0) keep producing results from
+  one submission while the callback returns `Action::Rearm`. Elsewhere the
+  loop resubmits. Multishot operations take no *timeout*.
+- **Provided buffer rings** — `Xev::BufferRing.new(loop, count, size)` gives
+  the kernel *count* buffers (a power of two) to pick from, so idle
+  connections hold no buffer. `read` and `recv` take a ring instead of a
+  buffer; `Result#buffer` is the data, and the buffer goes back to the ring
+  when the callback returns. An empty ring fails the operation with
+  `Errno::ENOBUFS`. `BufferRing#kernel?` reports whether the kernel or xev
+  manages it.
+- **Zero-copy send** — `send(…, zerocopy: true)` uses `IORING_OP_SEND_ZC`;
+  the callback runs once the kernel no longer reads the buffer. It pays off
+  for large buffers.
+- **Registered files and buffers** — `Loop#register_fd(fd)` and
+  `Loop#register_buffers(buffers)` save the kernel a lookup per operation;
+  later operations on the fd, or on memory inside a registered buffer, use
+  them on their own. `close` unregisters the fd. Both return `false` on
+  epoll.
+- **Setup flags** — `Loop.new(:io_uring, setup: :single_issuer)` (or
+  `:defer_taskrun`, `:sq_poll`) asks for `IORING_SETUP_SINGLE_ISSUER`,
+  `IORING_SETUP_DEFER_TASKRUN` or `IORING_SETUP_SQPOLL`. Flags the kernel
+  refuses are dropped; `Loop#uring_setup` returns the ones in use. A
+  single-issuer loop must be run from one thread, which `Xev::Runner` does.
 
 ### Ordered writes
 
@@ -181,17 +289,26 @@ runner.close
 ```
 
 Operations: `read`, `pread`, `write`, `pwrite`, `recv`, `send`, `recvmsg`
-(returns `{Result, Socket::IPAddress?}`), `sendmsg`, `accept`, `connect`,
-`close(fd)`, `shutdown`, `poll`, `timer`. `#close` cancels pending
-operations, whose fibers receive canceled results, and stops the thread;
-later operations raise `RuntimeError`. Buffers stay borrowed until the call
-returns.
+(returns `{Result, Socket::IPAddress?}`), `recv_from` (returns
+`{Result, Socket::Address?}`, Unix addresses included), `sendmsg`, `accept`,
+`connect`, `close(fd)`, `shutdown`, `poll`, `timer`, `splice`, `sendfile`,
+`open`, `stat` and `fstat` (return `{Result, Stat?}`), `fsync`, `rename`,
+`unlink`, `mkdir`, `work { … }` and `resolve(host)`. I/O operations take
+the same *timeout* as on a loop. `#wait` waits on an `Async`, `Process`,
+`Signal` or `Inotify` watcher and returns what its callback would yield,
+raising `Xev::Error` on failure.
+
+`#cancel(fiber)` cancels the operation *fiber* waits on; the fiber receives
+a canceled result, or `Xev::Error` from `#wait`. `#close` cancels pending
+operations the same way and stops the thread; later operations raise
+`RuntimeError`. Buffers stay borrowed until the call returns.
 
 ### Thread pool
 
 On the epoll backend, regular files cannot be polled, so their operations run
-on a `ThreadPool`. Loops share `ThreadPool.default` (4 threads) unless given
-their own:
+on a `ThreadPool`, as do file system operations the kernel has no io_uring
+opcode for. Loops share `ThreadPool.default` (4 threads) unless given their
+own:
 
 ```crystal
 pool = Xev::ThreadPool.new(8)
@@ -200,6 +317,11 @@ loop = Xev::Loop.new(:epoll, thread_pool: pool)
 
 Threads start on first use and stay parked for the life of the process.
 `Loop#close` waits for file operations still running on the pool.
+
+`Loop#work(c, -> { … })` runs any blocking code on the pool; the proc
+returns an `Int32` that the callback reads from `Result#value`.
+`Xev::DNS.resolve(loop, c, host, service)` resolves a name that way and
+yields `Array(Socket::Addrinfo)`, or the exception the lookup raised.
 
 ## Backends
 

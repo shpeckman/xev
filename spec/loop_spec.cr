@@ -616,8 +616,9 @@ describe Xev::Loop do
     File.delete(path)
   end
 
-  it "keeps a completion within 208 bytes" do
-    instance_sizeof(Xev::Completion).should be <= 208
+  # 208 bytes before per-operation timeouts added an 8-byte deadline.
+  it "keeps a completion within 216 bytes" do
+    instance_sizeof(Xev::Completion).should be <= 216
   end
 
   it "rejects a non-positive thread pool size" do

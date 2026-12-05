@@ -27,6 +27,10 @@ module Xev
       c
     end
 
+    def peek : Completion?
+      @head
+    end
+
     def empty? : Bool
       @head.nil?
     end

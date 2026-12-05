@@ -1,8 +1,35 @@
 module Xev
+  # Optional io_uring setup flags for `Loop.new`.
+  #
+  # Flags the kernel rejects are dropped; `Loop#uring_setup` reports the
+  # ones in effect. The epoll backend ignores them.
+  @[Flags]
+  enum UringSetup : UInt8
+    # A kernel thread polls the submission ring, so submitting needs no
+    # syscall while it is awake. Costs a busy kernel thread per loop.
+    SqPoll
+    # Promises that one thread submits; lets the kernel skip locking. The
+    # loop must then always run on the same thread, which is the first one
+    # to call `Loop#run`, like a `Runner` or the main fiber.
+    SingleIssuer
+    # Runs completion work only when the loop waits for results, which
+    # avoids interrupting the loop's thread. Implies `SingleIssuer`.
+    DeferTaskrun
+  end
+
   # :nodoc:
   # io_uring backend. Every completion maps to one SQE whose user_data is the
-  # completion's address; SQEs that do not fit the ring wait in `@overflow`.
+  # completion's address, plus a linked timeout SQE when it has a timeout;
+  # SQEs that do not fit the ring wait in `@overflow`.
+  #
+  # Tagged user_data values: `0` marks internal SQEs whose result is ignored,
+  # `WAKE` the thread pool's eventfd poll, and a completion address with bit
+  # 0 set its linked timeout.
   class Backend::Uring < Backend
+    private WAKE        = 2_u64
+    private LINK_BIT    = 1_u64
+    private FIXED_FILES =  1024
+
     @fd : Int32
     @sq_ring : Void*
     @sq_ring_size : LibC::SizeT
@@ -12,6 +39,7 @@ module Xev
     @sqes_size : LibC::SizeT
     @sq_head : UInt32*
     @sq_tail : UInt32*
+    @sq_flags : UInt32*
     @sq_array : UInt32*
     @sq_mask : UInt32
     @sq_entries : UInt32
@@ -24,31 +52,79 @@ module Xev
     @overflow = Queue.new
     @closed = false
 
+    # Setup flags in effect.
+    getter setup : UringSetup
+
+    # Opcodes the kernel supports, as a bit mask.
+    @ops : UInt64
+
+    # Relative timespecs of linked timeouts, one per SQE slot; the kernel
+    # copies them when it consumes the SQE.
+    @link_ts : LibUring::KernelTimespec*
+
+    # Completions whose multishot operation the callback stopped; each needs
+    # an internal cancel SQE.
+    @stops = [] of Completion
+    @wake_armed = false
+    @disabled : Bool
+
+    # Fixed file table: fd to slot, and free slots.
+    @fixed = {} of Int32 => Int32
+    @fixed_free = [] of Int32
+    @fixed_registered = false
+    @fixed_buffers = [] of Bytes
+    @buffer_rings = [] of BufferRing
+
     # Opcodes `#prep` emits; the ring is only used when the kernel has all.
     private REQUIRED_OPS = {
       LibUring::OP_NOP, LibUring::OP_POLL_ADD, LibUring::OP_SENDMSG, LibUring::OP_RECVMSG,
       LibUring::OP_TIMEOUT, LibUring::OP_TIMEOUT_REMOVE, LibUring::OP_ACCEPT,
       LibUring::OP_ASYNC_CANCEL, LibUring::OP_CONNECT, LibUring::OP_CLOSE, LibUring::OP_READ,
       LibUring::OP_WRITE, LibUring::OP_SEND, LibUring::OP_RECV, LibUring::OP_SHUTDOWN,
+      LibUring::OP_LINK_TIMEOUT,
     }
 
     # Creates a ring with *entries* submission slots. Returns `nil` when the
     # kernel refuses io_uring (missing, disabled or forbidden) or lacks an
     # opcode or fast poll, which non-blocking fds need to wait instead of
     # failing with `EAGAIN`.
-    def self.open(entries : Int32) : self?
-      params = LibUring::Params.new
-      fd = LibC.syscall(LibUring::SYS_IO_URING_SETUP, entries.to_u32, pointerof(params)).to_i32
-      if fd < 0
-        errno = Errno.value
-        return if errno.enosys? || errno.eperm? || errno.eacces?
-        raise RuntimeError.from_os_error("io_uring_setup", errno)
+    def self.open(entries : Int32, pool : ThreadPool = ThreadPool.default, setup : UringSetup = UringSetup::None) : self?
+      setup |= UringSetup::SingleIssuer if setup.defer_taskrun?
+      loop do
+        params = LibUring::Params.new
+        params.flags = setup_bits(setup)
+        fd = LibC.syscall(LibUring::SYS_IO_URING_SETUP, entries.to_u32, pointerof(params)).to_i32
+        if fd < 0
+          errno = Errno.value
+          return if errno.enosys? || errno.eperm? && setup.none? || errno.eacces?
+          if (errno.einval? || errno.eperm?) && !setup.none?
+            # Drop the newest flag the kernel may not know and retry.
+            setup = if setup.defer_taskrun?
+                      setup & ~UringSetup::DeferTaskrun
+                    elsif setup.single_issuer?
+                      setup & ~UringSetup::SingleIssuer
+                    else
+                      UringSetup::None
+                    end
+            next
+          end
+          raise RuntimeError.from_os_error("io_uring_setup", errno)
+        end
+        ops = supported_ops(fd)
+        unless params.features & LibUring::IORING_FEAT_FAST_POLL != 0 && REQUIRED_OPS.all? { |op| ops.bit(op) == 1 }
+          LibC.close(fd)
+          return
+        end
+        return new(fd, params, pool, setup, ops)
       end
-      unless params.features & LibUring::IORING_FEAT_FAST_POLL != 0 && supported?(fd)
-        LibC.close(fd)
-        return
-      end
-      new(fd, params)
+    end
+
+    private def self.setup_bits(setup : UringSetup) : UInt32
+      bits = 0_u32
+      bits |= LibUring::IORING_SETUP_SQPOLL if setup.sq_poll?
+      bits |= LibUring::IORING_SETUP_SINGLE_ISSUER | LibUring::IORING_SETUP_R_DISABLED if setup.single_issuer?
+      bits |= LibUring::IORING_SETUP_DEFER_TASKRUN if setup.defer_taskrun?
+      bits
     end
 
     @@available : Bool? = nil
@@ -62,17 +138,35 @@ module Xev
       @@available = !ring.nil?
     end
 
-    private def self.supported?(fd : Int32) : Bool
+    @@kernel : {Int32, Int32}? = nil
+
+    # Returns `true` when the running kernel is at least *major*.*minor*.
+    def self.kernel_at_least?(major : Int32, minor : Int32) : Bool
+      kernel = @@kernel ||= begin
+        uts = LibXev::Utsname.new
+        LibXev.uname(pointerof(uts))
+        release = String.new(uts.release.to_slice, truncate_at_null: true)
+        parts = release.split('.', 3)
+        {parts[0]?.try(&.to_i?) || 0, parts[1]?.try(&.to_i?) || 0}
+      end
+      {kernel[0], kernel[1]} >= {major, minor}
+    end
+
+    private def self.supported_ops(fd : Int32) : UInt64
       probe = LibUring::Probe.new
       ret = LibC.syscall(LibUring::SYS_IO_URING_REGISTER, fd, LibUring::IORING_REGISTER_PROBE,
         pointerof(probe), LibUring::PROBE_OPS)
-      return false if ret < 0
-      REQUIRED_OPS.all? do |op|
-        op < probe.ops_len && probe.ops[op].flags & LibUring::IO_URING_OP_SUPPORTED != 0
+      return 0_u64 if ret < 0
+      mask = 0_u64
+      Math.min(probe.ops_len.to_i, 64).times do |op|
+        mask |= 1_u64 << op if probe.ops[op].flags & LibUring::IO_URING_OP_SUPPORTED != 0
       end
+      mask
     end
 
-    private def initialize(@fd : Int32, params : LibUring::Params)
+    private def initialize(@fd : Int32, params : LibUring::Params, pool : ThreadPool, @setup : UringSetup, @ops : UInt64)
+      super(pool)
+      @disabled = setup.single_issuer?
       sq_off = params.sq_off
       cq_off = params.cq_off
       @sq_ring_size = LibC::SizeT.new(sq_off.array) + params.sq_entries * sizeof(UInt32)
@@ -90,10 +184,12 @@ module Xev
       sq = @sq_ring.as(UInt8*)
       @sq_head = (sq + sq_off.head).as(UInt32*)
       @sq_tail = (sq + sq_off.tail).as(UInt32*)
+      @sq_flags = (sq + sq_off.flags).as(UInt32*)
       @sq_array = (sq + sq_off.array).as(UInt32*)
       @sq_mask = (sq + sq_off.ring_mask).as(UInt32*).value
       @sq_entries = params.sq_entries
       @local_tail = @sq_tail.value
+      @link_ts = Pointer(LibUring::KernelTimespec).malloc(params.sq_entries)
 
       cq = @cq_ring.as(UInt8*)
       @cq_head = (cq + cq_off.head).as(UInt32*)
@@ -102,43 +198,59 @@ module Xev
       @cqes = (cq + cq_off.cqes).as(LibUring::Cqe*)
     end
 
+    private def supports?(op : UInt8) : Bool
+      @ops.bit(op) == 1
+    end
+
     def submit(c : Completion) : Nil
-      if @overflow.empty? && (sqe = next_sqe)
-        prep(sqe, c)
+      if @overflow.empty? && free_sqes >= sqes_needed(c)
+        prep(c)
       else
         @overflow.push(c)
       end
     end
 
     def tick(loop : Loop, wait : Bool) : Nil
-      while !@overflow.empty? && (sqe = next_sqe)
-        c = @overflow.pop.not_nil!
-        if c.state.adding?
-          prep(sqe, c)
-        else
-          # Canceled while queued: give the slot back.
-          @local_tail &-= 1
-        end
+      enable if @disabled
+      until @stops.empty? || free_sqes < 1
+        stop_sqe(@stops.pop)
       end
+      while (c = @overflow.peek) && free_sqes >= sqes_needed(c)
+        @overflow.pop
+        prep(c) if c.state.adding?
+      end
+      arm_wake if @wake_fd >= 0 && !@wake_armed
 
       min = wait && cq_empty? ? 1_u32 : 0_u32
       Atomic::Ops.store(@sq_tail, @local_tail, :release, volatile: true)
-      if @to_submit > 0 || min > 0
-        flags = min > 0 ? LibUring::IORING_ENTER_GETEVENTS : 0_u32
-        ret = LibC.syscall(LibUring::SYS_IO_URING_ENTER, @fd, @to_submit, min, flags, Pointer(Void).null, 0)
+      flags = 0_u32
+      flags |= LibUring::IORING_ENTER_GETEVENTS if min > 0 || @setup.defer_taskrun?
+      submit = @to_submit
+      if @setup.sq_poll?
+        # The kernel thread consumes the ring; wake it when it sleeps.
+        submit = 0_u32
+        if @to_submit > 0 && Atomic::Ops.load(@sq_flags, :acquire, volatile: true) & LibUring::IORING_SQ_NEED_WAKEUP != 0
+          flags |= LibUring::IORING_ENTER_SQ_WAKEUP
+        end
+        @to_submit = 0
+      end
+      if submit > 0 || flags != 0
+        ret = LibC.syscall(LibUring::SYS_IO_URING_ENTER, @fd, submit, min, flags, Pointer(Void).null, 0)
         if ret < 0
           errno = Errno.value
           raise RuntimeError.from_os_error("io_uring_enter", errno) unless errno.eintr? || errno.eagain? || errno.ebusy?
-        else
+        elsif !@setup.sq_poll?
           @to_submit -= Math.min(@to_submit, ret.to_u32)
         end
       end
       reap(loop)
+      drain_pool(loop)
     end
 
     def close : Nil
       return if @closed
       @closed = true
+      close_pool
       LibC.munmap(@sqes.as(Void*), @sqes_size)
       LibC.munmap(@cq_ring, @cq_ring_size) unless @cq_ring == @sq_ring
       LibC.munmap(@sq_ring, @sq_ring_size)
@@ -147,6 +259,81 @@ module Xev
 
     def finalize
       close
+    end
+
+    def register_buffer_ring(ring : BufferRing) : Bool
+      reg = LibUring::BufReg.new
+      reg.ring_addr = ring.ring_address
+      reg.ring_entries = ring.count.to_u32
+      reg.bgid = ring.group
+      return false unless register(LibUring::IORING_REGISTER_PBUF_RING, pointerof(reg).as(Void*), 1)
+      @buffer_rings << ring
+      true
+    end
+
+    def unregister_buffer_ring(ring : BufferRing) : Nil
+      return unless @buffer_rings.delete(ring)
+      reg = LibUring::BufReg.new
+      reg.bgid = ring.group
+      register(LibUring::IORING_UNREGISTER_PBUF_RING, pointerof(reg).as(Void*), 1)
+    end
+
+    def register_fd(fd : Int32) : Bool
+      return true if @fixed.has_key?(fd)
+      unless @fixed_registered
+        table = Array(Int32).new(FIXED_FILES, -1)
+        return false unless register(LibUring::IORING_REGISTER_FILES, table.to_unsafe.as(Void*), FIXED_FILES.to_u32)
+        @fixed_registered = true
+        @fixed_free = (0...FIXED_FILES).to_a.reverse!
+      end
+      return false unless slot = @fixed_free.pop?
+      unless update_file(slot, fd)
+        @fixed_free << slot
+        return false
+      end
+      @fixed[fd] = slot
+      true
+    end
+
+    def unregister_fd(fd : Int32) : Bool
+      return false unless slot = @fixed.delete(fd)
+      update_file(slot, -1)
+      @fixed_free << slot
+      true
+    end
+
+    def register_buffers(buffers : Array(Bytes)) : Bool
+      unregister_buffers
+      return true if buffers.empty?
+      iovs = buffers.map { |b| LibC::Iovec.new(iov_base: b.to_unsafe.as(Void*), iov_len: b.size) }
+      return false unless register(LibUring::IORING_REGISTER_BUFFERS, iovs.to_unsafe.as(Void*), iovs.size.to_u32)
+      @fixed_buffers = buffers.dup
+      true
+    end
+
+    def unregister_buffers : Nil
+      return if @fixed_buffers.empty?
+      register(LibUring::IORING_UNREGISTER_BUFFERS, Pointer(Void).null, 0)
+      @fixed_buffers.clear
+    end
+
+    private def update_file(slot : Int32, fd : Int32) : Bool
+      fds = StaticArray[fd]
+      # struct io_uring_files_update { u32 offset; u32 resv; u64 fds; }
+      update = StaticArray[slot.to_u64!, pointerof(fds).address]
+      register(LibUring::IORING_REGISTER_FILES_UPDATE, pointerof(update).as(Void*), 1)
+    end
+
+    private def register(opcode : UInt32, arg : Void*, count : UInt32) : Bool
+      LibC.syscall(LibUring::SYS_IO_URING_REGISTER, @fd, opcode, arg, count) >= 0
+    end
+
+    # Enables a ring created disabled, making this thread its submitter.
+    private def enable : Nil
+      @disabled = false
+      unless register(LibUring::IORING_REGISTER_ENABLE_RINGS, Pointer(Void).null, 0)
+        raise RuntimeError.from_errno("io_uring_register(ENABLE_RINGS)")
+      end
     end
 
     private def map(size : LibC::SizeT, offset : Int64) : Void*
@@ -159,33 +346,93 @@ module Xev
       Atomic::Ops.load(@cq_head, :monotonic, volatile: true) == Atomic::Ops.load(@cq_tail, :acquire, volatile: true)
     end
 
-    private def next_sqe : LibUring::Sqe*?
+    private def free_sqes : UInt32
       head = Atomic::Ops.load(@sq_head, :acquire, volatile: true)
-      return if @local_tail &- head >= @sq_entries
+      @sq_entries - (@local_tail &- head)
+    end
+
+    private def timed?(c : Completion) : Bool
+      c.timeout_ns > 0 && !c.multishot
+    end
+
+    private def sqes_needed(c : Completion) : UInt32
+      timed?(c) ? 2_u32 : 1_u32
+    end
+
+    # Returns the next SQE slot; callers checked `#free_sqes`.
+    private def next_sqe : LibUring::Sqe*
       index = @local_tail & @sq_mask
       @sq_array[index] = index
       @local_tail &+= 1
+      @to_submit += 1
       sqe = @sqes + index
       sqe.clear
       sqe
     end
 
-    private def prep(sqe : LibUring::Sqe*, c : Completion) : Nil
+    private def arm_wake : Nil
+      return if free_sqes < 1
+      sqe = next_sqe
+      s = sqe.value
+      s.opcode = LibUring::OP_POLL_ADD
+      s.fd = @wake_fd
+      s.op_flags = PollEvents::In.value.to_u32
+      s.len = LibUring::IORING_POLL_ADD_MULTI
+      s.user_data = WAKE
+      sqe.value = s
+      @wake_armed = true
+    end
+
+    private def watch_wakeup(fd : Int32) : Nil
+      # Armed on the next tick, which follows every submission.
+    end
+
+    private def stop_sqe(c : Completion) : Nil
+      sqe = next_sqe
+      s = sqe.value
+      s.opcode = LibUring::OP_ASYNC_CANCEL
+      s.fd = -1
+      s.addr = c.object_id
+      s.user_data = 0_u64
+      sqe.value = s
+    end
+
+    # Fails *c* without doing I/O: a NOP whose result is replaced by *errno*.
+    private def fail(s : LibUring::Sqe, c : Completion, errno : Errno) : LibUring::Sqe
+      c.failed = true
+      c.task_result = -errno.value
+      s.opcode = LibUring::OP_NOP
+      s.flags = 0_u8
+      s.fd = -1
+      s
+    end
+
+    private def prep(c : Completion) : Nil
+      op = c.op
+      if op.work? || op.fs? && !supports?(fs_opcode(op))
+        schedule(c)
+        return
+      end
       c.state = State::Active
-      @to_submit += 1
+      sqe = next_sqe
       s = sqe.value
       s.user_data = c.object_id
       s.fd = c.fd
       buffer = c.buffer
-      case c.op
+      case op
       in .noop?
         s.opcode = LibUring::OP_NOP
       in .accept?
-        c.expect_address
         s.opcode = LibUring::OP_ACCEPT
-        s.addr = c.addr_ptr.address
-        s.off = c.addrlen_ptr.address
         s.op_flags = c.flags.to_u32!
+        if c.multishot && Backend::Uring.kernel_at_least?(5, 19)
+          s.ioprio = LibUring::IORING_ACCEPT_MULTISHOT
+        else
+          c.multishot = false
+          c.expect_address
+          s.addr = c.addr_ptr.address
+          s.off = c.addrlen_ptr.address
+        end
       in .connect?
         s.opcode = LibUring::OP_CONNECT
         s.addr = c.addr_ptr.address
@@ -197,23 +444,27 @@ module Xev
         s.op_flags = c.flags.to_u32!
       in .read?, .pread?
         s.opcode = LibUring::OP_READ
-        s = rw(s, buffer, c.op.read? ? UInt64::MAX : c.offset.to_u64!)
+        s = rw(s, buffer, op.read? ? UInt64::MAX : c.offset.to_u64!)
+        s = c.ring ? select_buffer(s, c) : fixed_buffer(s, buffer, LibUring::OP_READ_FIXED)
       in .write?, .pwrite?
         s.opcode = LibUring::OP_WRITE
-        s = rw(s, buffer, c.op.write? ? UInt64::MAX : c.offset.to_u64!)
+        s = rw(s, buffer, op.write? ? UInt64::MAX : c.offset.to_u64!)
+        s = fixed_buffer(s, buffer, LibUring::OP_WRITE_FIXED)
       in .recv?
         s.opcode = LibUring::OP_RECV
         s = rw(s, buffer, 0_u64)
         s.op_flags = c.flags.to_u32!
+        s = select_buffer(s, c) if c.ring
       in .send?
-        s.opcode = LibUring::OP_SEND
+        c.zerocopy = false if c.zerocopy && !supports?(LibUring::OP_SEND_ZC)
+        s.opcode = c.zerocopy ? LibUring::OP_SEND_ZC : LibUring::OP_SEND
         s = rw(s, buffer, 0_u64)
         s.op_flags = (c.flags | LibXev::MSG_NOSIGNAL).to_u32!
       in .recvmsg?, .sendmsg?
         c.prepare_msg
-        s.opcode = c.op.recvmsg? ? LibUring::OP_RECVMSG : LibUring::OP_SENDMSG
+        s.opcode = op.recvmsg? ? LibUring::OP_RECVMSG : LibUring::OP_SENDMSG
         s.addr = c.msg_ptr.address
-        s.op_flags = (c.op.sendmsg? ? c.flags | LibXev::MSG_NOSIGNAL : c.flags).to_u32!
+        s.op_flags = (op.sendmsg? ? c.flags | LibXev::MSG_NOSIGNAL : c.flags).to_u32!
       in .shutdown?
         s.opcode = LibUring::OP_SHUTDOWN
         s.len = c.flags.to_u32!
@@ -225,10 +476,98 @@ module Xev
         s.op_flags = LibUring::IORING_TIMEOUT_ABS
       in .cancel?
         target = c.target.not_nil!
-        s.opcode = target.op.timer? ? LibUring::OP_TIMEOUT_REMOVE : LibUring::OP_ASYNC_CANCEL
-        s.fd = -1
-        s.addr = target.object_id
+        if target.pooled
+          s = fail(s, c, Errno::EALREADY)
+        else
+          s.opcode = target.op.timer? ? LibUring::OP_TIMEOUT_REMOVE : LibUring::OP_ASYNC_CANCEL
+          s.fd = -1
+          s.addr = target.object_id
+        end
+      in .splice?
+        sp = c.splice
+        s.opcode = LibUring::OP_SPLICE
+        s.splice_fd_in = c.fd
+        s.addr = c.offset.to_u64!
+        s.fd = sp.fd_out
+        s.off = sp.off_out.to_u64!
+        s.len = sp.len
+        s.op_flags = c.flags.to_u32!
+      in .sendfile?
+        # No sendfile opcode: wait until the socket is writable, then send
+        # from the loop's thread.
+        c.polling = true
+        s.opcode = LibUring::OP_POLL_ADD
+        s.fd = c.splice.fd_out
+        s.op_flags = PollEvents::Out.value.to_u32
+      in .open?
+        fs = c.fs
+        s.opcode = LibUring::OP_OPENAT
+        s.addr = fs.path.address
+        s.len = fs.mode
+        s.op_flags = c.flags.to_u32!
+      in .stat?
+        fs = c.fs
+        s.opcode = LibUring::OP_STATX
+        s.addr = fs.path.address
+        s.len = fs.mode
+        s.off = buffer.to_unsafe.address
+        s.op_flags = c.flags.to_u32!
+      in .fsync?
+        s.opcode = LibUring::OP_FSYNC
+        s.op_flags = c.flags.to_u32!
+      in .rename?
+        fs = c.fs
+        s.opcode = LibUring::OP_RENAMEAT
+        s.addr = fs.path.address
+        s.len = fs.dirfd2.to_u32!
+        s.off = fs.path2.address
+        s.op_flags = c.flags.to_u32!
+      in .unlink?
+        fs = c.fs
+        s.opcode = LibUring::OP_UNLINKAT
+        s.addr = fs.path.address
+        s.op_flags = c.flags.to_u32!
+      in .mkdir?
+        fs = c.fs
+        s.opcode = LibUring::OP_MKDIRAT
+        s.addr = fs.path.address
+        s.len = fs.mode
+      in .work?, .prepare?, .check?, .idle?
+        raise "BUG: #{op} reached the io_uring backend"
       end
+      s = fixed_file(s, op) unless @fixed.empty?
+
+      if timed?(c)
+        s.flags |= LibUring::IOSQE_IO_LINK
+        sqe.value = s
+        c.linked = true
+        link_timeout(c)
+      else
+        sqe.value = s
+      end
+    end
+
+    private def fs_opcode(op : Op) : UInt8
+      case op
+      when .open?   then LibUring::OP_OPENAT
+      when .stat?   then LibUring::OP_STATX
+      when .rename? then LibUring::OP_RENAMEAT
+      when .unlink? then LibUring::OP_UNLINKAT
+      else               LibUring::OP_MKDIRAT
+      end
+    end
+
+    private def link_timeout(c : Completion) : Nil
+      sqe = next_sqe
+      ts = @link_ts + (sqe - @sqes)
+      ns = c.timeout_ns
+      ts.value = LibUring::KernelTimespec.new(tv_sec: ns // 1_000_000_000, tv_nsec: ns % 1_000_000_000)
+      s = sqe.value
+      s.opcode = LibUring::OP_LINK_TIMEOUT
+      s.fd = -1
+      s.addr = ts.address
+      s.len = 1
+      s.user_data = c.object_id | LINK_BIT
       sqe.value = s
     end
 
@@ -239,6 +578,55 @@ module Xev
       s
     end
 
+    # Lets the kernel pick the buffer from the completion's `BufferRing`, or
+    # takes one in user space when the ring is not registered.
+    private def select_buffer(s : LibUring::Sqe, c : Completion) : LibUring::Sqe
+      ring = c.buffer_ring.not_nil!
+      if ring.kernel?
+        s.flags |= LibUring::IOSQE_BUFFER_SELECT
+        s.buf_index = ring.group
+        s.addr = 0_u64
+        s.len = 0_u32
+        if c.multishot && c.op.recv? && Backend::Uring.kernel_at_least?(6, 0)
+          s.ioprio = LibUring::IORING_RECV_MULTISHOT
+        else
+          c.multishot = false
+        end
+        s
+      else
+        c.multishot = false
+        return fail(s, c, Errno::ENOBUFS) unless c.take_ring_buffer
+        rw(s, c.buffer, s.off)
+      end
+    end
+
+    private def fixed_buffer(s : LibUring::Sqe, buffer : Bytes, opcode : UInt8) : LibUring::Sqe
+      return s if @fixed_buffers.empty? || buffer.empty?
+      start = buffer.to_unsafe.address
+      stop = start + buffer.size
+      @fixed_buffers.each_with_index do |b, i|
+        base = b.to_unsafe.address
+        if start >= base && stop <= base + b.size
+          s.opcode = opcode
+          s.buf_index = i.to_u16
+          break
+        end
+      end
+      s
+    end
+
+    private def fixed_file(s : LibUring::Sqe, op : Op) : LibUring::Sqe
+      case op
+      when .read?, .pread?, .write?, .pwrite?, .recv?, .send?, .recvmsg?, .sendmsg?,
+           .accept?, .connect?, .poll?, .shutdown?, .fsync?
+        if slot = @fixed[s.fd]?
+          s.fd = slot
+          s.flags |= LibUring::IOSQE_FIXED_FILE
+        end
+      end
+      s
+    end
+
     private def reap(loop : Loop) : Nil
       head = Atomic::Ops.load(@cq_head, :monotonic, volatile: true)
       tail = Atomic::Ops.load(@cq_tail, :acquire, volatile: true)
@@ -246,8 +634,94 @@ module Xev
         cqe = @cqes[head & @cq_mask]
         head &+= 1
         Atomic::Ops.store(@cq_head, head, :release, volatile: true)
-        loop.complete(Pointer(Void).new(cqe.user_data).as(Completion), cqe.res)
+        handle(loop, cqe.user_data, cqe.res, cqe.flags)
         tail = Atomic::Ops.load(@cq_tail, :acquire, volatile: true) if head == tail
+      end
+    end
+
+    private def handle(loop : Loop, user_data : UInt64, res : Int32, flags : UInt32) : Nil
+      case user_data
+      when 0_u64
+        return
+      when WAKE
+        drain_wakeup
+        @wake_armed = false if flags & LibUring::IORING_CQE_F_MORE == 0
+        return
+      end
+
+      if user_data & LINK_BIT != 0
+        c = Pointer(Void).new(user_data & ~LINK_BIT).as(Completion)
+        c.linked = false
+        c.timed_out = true if res == -Errno::ETIME.value
+        finish(loop, c)
+        return
+      end
+
+      c = Pointer(Void).new(user_data).as(Completion)
+      if c.bits & (Completion::MULTISHOT | Completion::ZEROCOPY | Completion::LINKED |
+                   Completion::TIMED_OUT | Completion::FAILED | Completion::POLLING) == 0
+        loop.complete(c, res, flags)
+      elsif c.multishot
+        multishot(loop, c, res, flags)
+      else
+        if c.polling && res >= 0
+          # Sendfile: the socket is writable.
+          res = c.perform
+          if res == -Errno::EAGAIN.value && !c.linked && !c.timed_out
+            c.state = State::Adding
+            submit(c)
+            return
+          end
+        end
+        if c.zerocopy && flags & LibUring::IORING_CQE_F_NOTIF != 0
+          c.notif_pending = false
+        else
+          c.notif_pending = true if c.zerocopy && flags & LibUring::IORING_CQE_F_MORE != 0
+          c.op_done = true
+          c.task_result = res unless c.failed
+          # @dup_fd is unused on io_uring; it holds the stashed CQE flags.
+          c.dup_fd = flags.to_i32!
+        end
+        finish(loop, c)
+      end
+    end
+
+    # Delivers *c* once every CQE of its submission arrived.
+    private def finish(loop : Loop, c : Completion) : Nil
+      return if c.linked || c.notif_pending || !c.op_done
+      res = c.task_result
+      res = -Errno::ETIMEDOUT.value if c.timed_out && res == -Errno::ECANCELED.value
+      flags = c.dup_fd.to_u32!
+      c.dup_fd = -1
+      loop.complete(c, res, flags & ~(LibUring::IORING_CQE_F_MORE | LibUring::IORING_CQE_F_NOTIF))
+    end
+
+    private def multishot(loop : Loop, c : Completion, res : Int32, flags : UInt32) : Nil
+      more = flags & LibUring::IORING_CQE_F_MORE != 0
+      if c.stopping
+        # The callback stopped: drop the results still in flight.
+        LibC.close(res) if c.op.accept? && res >= 0
+        if flags & LibUring::IORING_CQE_F_BUFFER != 0
+          c.buffer_ring.try &.recycle((flags >> LibUring::IORING_CQE_BUFFER_SHIFT).to_i32)
+        end
+        loop.complete_stopped(c) unless more
+        return
+      end
+      unless more
+        loop.complete(c, res, flags)
+        return
+      end
+      if c.op.accept? && res >= 0
+        c.expect_address
+        LibC.getpeername(res, c.addr_ptr, c.addrlen_ptr)
+      end
+      unless loop.complete_more(c, res, flags)
+        c.stopping = true
+        if free_sqes >= 1
+          stop_sqe(c)
+        else
+          @stops << c
+        end
       end
     end
   end

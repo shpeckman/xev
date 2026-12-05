@@ -22,14 +22,16 @@ module Xev
     @wake = Completion.new
     @mutex = Mutex.new
     @pending = Deque(Loop ->).new
-    @inflight = Set(Completion).new
+    # Completions in flight by the fiber waiting on them; loop thread only.
+    @inflight = {} of Fiber => Completion
     @closing = false
     @closed = false
 
-    # Creates a runner whose loop uses *backend*, *entries* and
-    # *thread_pool* like `Loop.new`, and starts its thread.
-    def initialize(backend : BackendKind = :auto, entries : Int32 = 256, thread_pool : ThreadPool = ThreadPool.default)
-      @loop = Loop.new(backend, entries, thread_pool)
+    # Creates a runner whose loop uses *backend*, *entries*, *thread_pool*
+    # and *setup* like `Loop.new`, and starts its thread.
+    def initialize(backend : BackendKind = :auto, entries : Int32 = 256, thread_pool : ThreadPool = ThreadPool.default,
+                   setup : UringSetup = UringSetup::None)
+      @loop = Loop.new(backend, entries, thread_pool, setup)
       @async.wait(@loop, @wake) do |l, _, _|
         drain(l)
         Action::Rearm unless @closing
@@ -51,6 +53,18 @@ module Xev
       @closed
     end
 
+    # Cancels the operation *fiber* is waiting on, if any; that fiber then
+    # receives a canceled `Result` or, for the watcher waits, raises the
+    # `Error`. Operations that already finished, or that run on the thread
+    # pool, are not affected.
+    def cancel(fiber : Fiber) : Nil
+      post do |l|
+        if c = @inflight[fiber]?
+          l.cancel(c, Completion.new) { nil } if c.state.active? || c.state.adding?
+        end
+      end
+    end
+
     # Cancels every pending operation, whose fibers then receive a canceled
     # `Result`, and stops the runner's thread once they all returned.
     #
@@ -65,7 +79,7 @@ module Xev
     end
 
     # Reads from *fd* into *buffer*; see `Loop#read`.
-    await_op read
+    await_op read, having: buffer
 
     # Reads from *fd* at *offset* into *buffer*; see `Loop#pread`.
     await_op pread
@@ -77,7 +91,7 @@ module Xev
     await_op pwrite
 
     # Receives into *buffer* from socket *fd*; see `Loop#recv`.
-    await_op recv
+    await_op recv, having: buffer
 
     # Sends *buffer* on socket *fd*; see `Loop#send`.
     await_op send
@@ -95,6 +109,20 @@ module Xev
       {result, address}
     end
 
+    # Like `#recvmsg`, but also returns Unix socket peers; see
+    # `Completion#socket_address`.
+    def recv_from(fd : Int32, buffer : Bytes, flags : Int32 = 0, timeout : Time::Span? = nil) : {Result, ::Socket::Address?}
+      address = nil
+      result = await do |l, c, cb|
+        c.wide_address = true
+        l.recvmsg(c, fd, buffer, flags, timeout) do |loop, comp, r|
+          address = comp.socket_address
+          cb.call(loop, comp, r)
+        end
+      end
+      {result, address}
+    end
+
     # Receives with the caller-owned *message*; see `Loop#recvmsg`.
     await_op recvmsg, having: message
 
@@ -105,7 +133,7 @@ module Xev
     await_op sendmsg, having: message
 
     # Accepts a connection on *fd*; the result's value is the new socket.
-    await_op accept
+    await_op accept, skip: [multishot]
 
     # Connects socket *fd* to *address*; see `Loop#connect`.
     await_op connect
@@ -123,31 +151,145 @@ module Xev
     # cancellation by `#close`.
     await_op timer
 
+    # Moves bytes between *fd_in* and *fd_out*, one of them a pipe; see
+    # `Loop#splice`.
+    await_op splice
+
+    # Sends file *fd_in* to socket *fd_out*; see `Loop#sendfile`.
+    await_op sendfile
+
+    # Opens *path*; the result's value is the new fd. See `Loop#open`.
+    await_op open
+
+    # Flushes *fd* to storage; see `Loop#fsync`.
+    await_op fsync
+
+    # Renames *from* to *to*; see `Loop#rename`.
+    await_op rename
+
+    # Removes *path*; see `Loop#unlink`.
+    await_op unlink
+
+    # Creates directory *path*; see `Loop#mkdir`.
+    await_op mkdir
+
+    # Returns the metadata of *path*, or `nil` with the failed result; see
+    # `Loop#stat`.
+    def stat(path : String, follow_symlinks : Bool = true, dir : Int32 = LibXev::AT_FDCWD) : {Result, Stat?}
+      stat = nil
+      result = await do |l, c, cb|
+        l.stat(c, path, follow_symlinks, dir) do |loop, comp, r|
+          stat = comp.stat
+          cb.call(loop, comp, r)
+        end
+      end
+      {result, stat}
+    end
+
+    # Returns the metadata of open *fd*; see `Loop#fstat`.
+    def fstat(fd : Int32) : {Result, Stat?}
+      stat = nil
+      result = await do |l, c, cb|
+        l.fstat(c, fd) do |loop, comp, r|
+          stat = comp.stat
+          cb.call(loop, comp, r)
+        end
+      end
+      {result, stat}
+    end
+
+    # Runs *task* on the loop's thread pool and returns its result as the
+    # result's value; negative values are `-errno`. See `Loop#work`.
+    def work(&task : -> Int32) : Result
+      await { |l, c, cb| l.work(c, task, &cb) }
+    end
+
+    # Resolves *host*; see `DNS.resolve`. Raises `Socket::Addrinfo::Error`
+    # when the lookup fails.
+    def resolve(host : String, service : Int32 | String | Nil = nil,
+                family : ::Socket::Family = ::Socket::Family::UNSPEC,
+                type : ::Socket::Type = ::Socket::Type::STREAM,
+                protocol : ::Socket::Protocol = ::Socket::Protocol::IP) : Array(::Socket::Addrinfo)
+      value = nil
+      await do |l, c, cb|
+        DNS.resolve(l, c, host, service, family, type, protocol) do |loop, comp, v|
+          value = v
+          cb.call(loop, comp, Result.new(Op::Work, 0))
+        end
+      end
+      case outcome = value
+      in Exception then raise outcome
+      in Array     then outcome
+      in Nil       then raise Error.new(Op::Work, Errno::ECANCELED)
+      end
+    end
+
+    # Waits for *async*'s next `Async#notify`.
+    def wait(async : Async) : Result
+      await { |l, c, cb| async.wait(l, c, &cb) }
+    end
+
+    # Waits until *process* exits and returns its status. Raises `Error`
+    # when canceled.
+    def wait(process : Process) : ::Process::Status
+      watch(process)
+    end
+
+    # Waits for the next delivery of *signal*'s signal and returns how many
+    # arrived. Raises `Error` when canceled.
+    def wait(signal : Signal) : Int32
+      watch(signal)
+    end
+
+    # Waits for the next events of *inotify*. Raises `Error` when canceled.
+    def wait(inotify : Inotify) : Array(Inotify::Event)
+      watch(inotify)
+    end
+
+    # Waits on a watcher whose callback yields a value or an `Error`.
+    private def watch(watcher)
+      value = nil
+      await do |l, c, cb|
+        watcher.wait(l, c) do |loop, comp, v|
+          value = v
+          cb.call(loop, comp, Result.new(Op::Noop, 0))
+        end
+      end
+      outcome = value
+      raise outcome if outcome.is_a?(Error)
+      outcome.not_nil!
+    end
+
     # Hands *op* to the loop thread and suspends until its callback runs.
     private def await(&op : Loop, Completion, Callback ->) : Result
       done = Channel(Result | Exception).new(1)
-      submit = ->(l : Loop) do
+      fiber = Fiber.current
+      post do |l|
         c = Completion.new
+        @inflight[fiber] = c
         begin
           op.call(l, c, Callback.new do |_, comp, r|
-            @inflight.delete(comp)
+            @inflight.delete(fiber) if @inflight[fiber]?.same?(comp)
             done.send(r)
             nil
           end)
-          @inflight << c
         rescue ex
+          @inflight.delete(fiber)
           done.send(ex)
         end
-        nil
       end
-      @mutex.synchronize do
-        raise RuntimeError.new("Runner is closed") if @closed
-        @pending << submit
-      end
-      @async.notify
       result = done.receive
       raise result if result.is_a?(Exception)
       result
+    end
+
+    # Runs *block* on the loop thread.
+    private def post(&block : Loop ->) : Nil
+      @mutex.synchronize do
+        raise RuntimeError.new("Runner is closed") if @closed
+        @pending << block
+      end
+      @async.notify
     end
 
     # Runs on the loop thread: submits queued operations and, once `#close`
@@ -161,7 +303,7 @@ module Xev
       ops.each &.call(l)
       return unless closed
       @closing = true
-      @inflight.each { |c| l.cancel(c, Completion.new) { nil } }
+      @inflight.each_value { |c| l.cancel(c, Completion.new) { nil } }
     end
   end
 end

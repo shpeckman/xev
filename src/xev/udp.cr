@@ -10,6 +10,8 @@ module Xev
   # ```
   class UDP
     include Ops
+    include SocketOptions
+    include UDPOptions
 
     getter fd : Int32
 

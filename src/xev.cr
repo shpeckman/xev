@@ -1,18 +1,25 @@
 require "socket"
 require "./xev/lib_uring"
 require "./xev/lib_xev"
+require "./xev/stat"
 require "./xev/completion"
 require "./xev/ops"
 require "./xev/queue"
 require "./xev/thread_pool"
 require "./xev/backend"
 require "./xev/loop"
+require "./xev/buffer_ring"
 require "./xev/write_queue"
+require "./xev/socket_options"
 require "./xev/async"
 require "./xev/process"
 require "./xev/tcp"
 require "./xev/udp"
 require "./xev/file"
+require "./xev/unix"
+require "./xev/signal"
+require "./xev/inotify"
+require "./xev/dns"
 require "./xev/runner"
 
 # Callback-based event loop on io_uring and epoll, ported from libxev.
@@ -20,5 +27,5 @@ require "./xev/runner"
 # See `Loop` for the entry point.
 module Xev
   # Version of this shard.
-  VERSION = "1.0.2"
+  VERSION = "1.1.0"
 end

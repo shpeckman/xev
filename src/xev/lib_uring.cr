@@ -12,14 +12,52 @@ lib LibUring
   IORING_OFF_SQES    = 0x10000000_i64
 
   IORING_FEAT_SINGLE_MMAP =  1_u32
-  IORING_ENTER_GETEVENTS  =  1_u32
-  IORING_TIMEOUT_ABS      =  1_u32
   IORING_FEAT_FAST_POLL   = 32_u32
-  IORING_REGISTER_PROBE   =  8_u32
-  IO_URING_OP_SUPPORTED   =  1_u16
-  PROBE_OPS               =     64
+
+  IORING_SETUP_SQPOLL        = 2_u32
+  IORING_SETUP_R_DISABLED    = 1_u32 << 6
+  IORING_SETUP_SUBMIT_ALL    = 1_u32 << 7
+  IORING_SETUP_COOP_TASKRUN  = 1_u32 << 8
+  IORING_SETUP_SINGLE_ISSUER = 1_u32 << 12
+  IORING_SETUP_DEFER_TASKRUN = 1_u32 << 13
+
+  IORING_SQ_NEED_WAKEUP = 1_u32
+
+  IORING_ENTER_GETEVENTS = 1_u32
+  IORING_ENTER_SQ_WAKEUP = 2_u32
+
+  IORING_TIMEOUT_ABS = 1_u32
+
+  IORING_REGISTER_BUFFERS      =  0_u32
+  IORING_UNREGISTER_BUFFERS    =  1_u32
+  IORING_REGISTER_FILES        =  2_u32
+  IORING_UNREGISTER_FILES      =  3_u32
+  IORING_REGISTER_FILES_UPDATE =  6_u32
+  IORING_REGISTER_PROBE        =  8_u32
+  IORING_REGISTER_ENABLE_RINGS = 12_u32
+  IORING_REGISTER_PBUF_RING    = 22_u32
+  IORING_UNREGISTER_PBUF_RING  = 23_u32
+  IO_URING_OP_SUPPORTED        =  1_u16
+  PROBE_OPS                    =     64
+
+  IOSQE_FIXED_FILE    =  1_u8
+  IOSQE_IO_LINK       =  4_u8
+  IOSQE_BUFFER_SELECT = 32_u8
+
+  IORING_CQE_F_BUFFER     = 1_u32
+  IORING_CQE_F_MORE       = 2_u32
+  IORING_CQE_F_NOTIF      = 8_u32
+  IORING_CQE_BUFFER_SHIFT =    16
+
+  IORING_POLL_ADD_MULTI   = 1_u32
+  IORING_ACCEPT_MULTISHOT = 1_u16
+  IORING_RECV_MULTISHOT   = 2_u16
+  IORING_FSYNC_DATASYNC   = 1_u32
 
   OP_NOP            =  0_u8
+  OP_FSYNC          =  3_u8
+  OP_READ_FIXED     =  4_u8
+  OP_WRITE_FIXED    =  5_u8
   OP_POLL_ADD       =  6_u8
   OP_SENDMSG        =  9_u8
   OP_RECVMSG        = 10_u8
@@ -27,13 +65,22 @@ lib LibUring
   OP_TIMEOUT_REMOVE = 12_u8
   OP_ACCEPT         = 13_u8
   OP_ASYNC_CANCEL   = 14_u8
+  OP_LINK_TIMEOUT   = 15_u8
   OP_CONNECT        = 16_u8
+  OP_OPENAT         = 18_u8
   OP_CLOSE          = 19_u8
+  OP_FILES_UPDATE   = 20_u8
+  OP_STATX          = 21_u8
   OP_READ           = 22_u8
   OP_WRITE          = 23_u8
   OP_SEND           = 26_u8
   OP_RECV           = 27_u8
+  OP_SPLICE         = 30_u8
   OP_SHUTDOWN       = 34_u8
+  OP_RENAMEAT       = 35_u8
+  OP_UNLINKAT       = 36_u8
+  OP_MKDIRAT        = 37_u8
+  OP_SEND_ZC        = 47_u8
 
   struct SqringOffsets
     head : UInt32
@@ -108,6 +155,21 @@ lib LibUring
     resv : UInt16
     resv2 : UInt32[3]
     ops : ProbeOp[64]
+  end
+
+  struct BufReg
+    ring_addr : UInt64
+    ring_entries : UInt32
+    bgid : UInt16
+    flags : UInt16
+    resv : UInt64[3]
+  end
+
+  struct Buf
+    addr : UInt64
+    len : UInt32
+    bid : UInt16
+    resv : UInt16
   end
 
   struct KernelTimespec
