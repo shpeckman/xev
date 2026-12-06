@@ -4,11 +4,12 @@ Gaps between xev and a general-purpose event loop shard.
 
 ## Crystal runtime integration
 
-- [ ] Implement the `Crystal::EventLoop` interface (selected with
+- [x] Implement the `Crystal::EventLoop` interface (selected with
       `-Devloop=`) so stdlib I/O (`TCPSocket`, `File`, `sleep`, `select`
       timeouts, `HTTP::Server`) runs on xev without API changes
-- [ ] `IO` subclass on top of `Xev::Runner` so `IO#gets`,
-      `OpenSSL::SSL::Socket` and HTTP code work on xev in the meantime
+- [x] `IO` subclass on top of `Xev::Runner` so `IO#gets`,
+      `OpenSSL::SSL::Socket` and HTTP code work on xev
+- [x] Futures: `Xev.async`, `Runner#async`
 
 ## Watchers and operations
 
@@ -39,10 +40,12 @@ Gaps between xev and a general-purpose event loop shard.
 
 ## Ecosystem and polish
 
-- [ ] TLS on top of xev
-- [ ] Stream abstraction
-- [ ] HTTP layer
+- [x] TLS on top of xev (`OpenSSL::SSL` over `Xev::Stream`, or the
+      standard library on `-Devloop=xev`)
+- [x] Stream abstraction (`Xev::Stream`, `Xev::Listener`)
+- [x] HTTP layer (the standard library's, over `Xev::Listener` or
+      `-Devloop=xev`)
 - [ ] Publish the API docs
-- [ ] More examples beyond the timer and the echo server
+- [x] More examples beyond the timer and the echo server
 - [ ] Benchmark baseline: check in results, or track them in CI to catch
       regressions

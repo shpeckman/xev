@@ -40,3 +40,62 @@ Cancellation and shutdown
 a canceled result, or ``Xev::Error`` from ``#wait``. ``#close`` cancels
 pending operations the same way and stops the thread; later operations raise
 ``RuntimeError``. Buffers stay borrowed until the call returns.
+
+Futures
+-------
+
+``runner.async { … }`` runs a block in a new fiber and returns an
+``Xev::Future``; ``#await`` waits for its value or raises its exception, and
+any number of fibers may await one future. ``#cancel`` cancels the runner
+operation the fiber waits on at the time, which then returns a canceled
+result.
+
+.. code-block:: crystal
+
+   runner = Xev::Runner.new
+   page = runner.async { runner.read(fd, buffer).value }
+   pause = runner.async { runner.timer(1.second) }
+   page.await          # => bytes read
+   pause.cancel        # => true
+   pause.await.trigger # => Xev::TimerTrigger::Cancel
+
+``Xev.async`` does the same without a runner. ``#await(timeout)`` raises
+``Xev::Future::TimeoutError`` when the future is not complete in time, and
+``Future.new`` with ``#resolve`` and ``#reject`` makes one to complete by
+hand.
+
+Streams
+-------
+
+``Xev::Stream`` is a buffered ``IO`` over an fd whose reads and writes run on
+a runner, so ``gets``, ``puts``, ``HTTP::Client``, ``OpenSSL::SSL::Socket``
+and anything else that takes an ``IO`` work on xev. ``Xev::Listener`` is a
+``Socket::Server`` that accepts streams, so ``HTTP::Server#bind`` and
+``OpenSSL::SSL::Server`` take it.
+
+.. code-block:: crystal
+
+   runner = Xev::Runner.new
+
+   server = HTTP::Server.new { |context| context.response.print "hello" }
+   listener = Xev::Listener.tcp(runner, "127.0.0.1", 8080)
+   server.bind(listener)
+   spawn { server.listen }
+
+   stream = Xev::Stream.connect(runner, "127.0.0.1", 8080)
+   client = HTTP::Client.new(stream)
+   client.get("/").body # => "hello"
+
+``Stream.connect`` takes a host and port or a ``Socket::Address``,
+``Stream.unix`` a socket path and ``Stream.open`` a file path and
+``File.open`` mode; ``Stream.new`` wraps any fd. ``read_timeout`` and
+``write_timeout`` raise ``IO::TimeoutError``. Closing a stream or listener
+cancels the operations other fibers wait on: reads raise ``IO::Error`` and
+``Listener#accept?`` returns ``nil``.
+
+Reads, writes and accepts on sockets and nonblocking pipes first try the
+system call on the calling fiber's thread; only when it would block does
+the operation go to the runner's thread and back. Regular files always go
+through the runner. A TCP ping-pong reaches about 95k round trips/s,
+against 129k with the standard library's sockets; for throughput, use the
+xev event loop (see `the event loop guide <event_loop.rst>`_).

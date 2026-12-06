@@ -1,0 +1,174 @@
+require "./spec_helper"
+require "http/server"
+require "http/client"
+require "openssl"
+
+private def echo_listener(runner)
+  listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+  spawn do
+    while client = listener.accept?
+      spawn do
+        while line = client.gets
+          client.puts line
+        end
+        client.close
+      end
+    end
+  end
+  listener
+end
+
+private def port(listener)
+  listener.local_address.as(Socket::IPAddress).port
+end
+
+describe Xev::Stream do
+  each_backend do |kind|
+    it "talks lines over TCP" do
+      runner = Xev::Runner.new(kind)
+      listener = echo_listener(runner)
+      stream = Xev::Stream.connect(runner, "127.0.0.1", port(listener))
+      stream.puts "hello"
+      stream.gets.should eq "hello"
+      stream.remote_address.should eq listener.local_address
+      stream.close
+      stream.closed?.should be_true
+      listener.close
+      runner.close
+    end
+
+    it "reads to the end of a pipe" do
+      runner = Xev::Runner.new(kind)
+      reader, writer = IO.pipe
+      stream = Xev::Stream.new(runner, reader.fd, close_fd: false)
+      writer.print "a\nb\n"
+      writer.close
+      stream.gets_to_end.should eq "a\nb\n"
+      stream.close
+      reader.close
+      runner.close
+    end
+
+    it "writes and reads a file" do
+      runner = Xev::Runner.new(kind)
+      path = File.tempname("xev-stream")
+      Xev::Stream.open(runner, path, "w").tap { |f| f.print "one\ntwo\n" }.close
+      file = Xev::Stream.open(runner, path)
+      file.gets.should eq "one"
+      file.gets.should eq "two"
+      file.gets.should be_nil
+      file.rewind
+      file.gets.should eq "one"
+      file.close
+      expect_raises(File::NotFoundError) { Xev::Stream.open(runner, path + ".missing") }
+      runner.close
+    ensure
+      File.delete?(path) if path
+    end
+
+    it "times out a read" do
+      runner = Xev::Runner.new(kind)
+      reader, writer = IO.pipe
+      stream = Xev::Stream.new(runner, reader.fd, close_fd: false, read_timeout: 20.milliseconds)
+      expect_raises(IO::TimeoutError, "Read timed out") { stream.gets }
+      stream.close
+      runner.close
+      reader.close
+      writer.close
+    end
+
+    it "fails reads another fiber waits on when closed" do
+      runner = Xev::Runner.new(kind)
+      a, b = Xev::UNIX.pair
+      stream = Xev::Stream.new(runner, a.fd)
+      error = Channel(Exception?).new
+      spawn do
+        stream.gets
+        error.send(nil)
+      rescue ex
+        error.send(ex)
+      end
+      sleep 10.milliseconds
+      stream.close
+      error.receive.should be_a(IO::Error)
+      expect_raises(IO::Error, "Closed stream") { stream.gets }
+      LibC.close(b.fd)
+      runner.close
+    end
+
+    it "refuses a connection to a closed port" do
+      runner = Xev::Runner.new(kind)
+      listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+      address = listener.local_address.as(Socket::IPAddress)
+      listener.close
+      expect_raises(Socket::ConnectError) { Xev::Stream.connect(runner, address) }
+      runner.close
+    end
+
+    it "talks over a Unix socket" do
+      runner = Xev::Runner.new(kind)
+      path = File.tempname("xev", ".sock")
+      listener = Xev::Listener.unix(runner, path)
+      spawn { listener.accept { |client| client.puts client.gets.to_s.upcase } }
+      stream = Xev::Stream.unix(runner, path)
+      stream.puts "unix"
+      stream.gets.should eq "UNIX"
+      stream.close
+      listener.close
+      File.exists?(path).should be_false
+      runner.close
+    end
+  end
+end
+
+describe Xev::Listener do
+  each_backend do |kind|
+    it "returns nil from accept? once closed" do
+      runner = Xev::Runner.new(kind)
+      listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+      result = Channel(Xev::Stream?).new
+      spawn { result.send(listener.accept?) }
+      sleep 10.milliseconds
+      listener.close
+      result.receive.should be_nil
+      expect_raises(IO::Error) { listener.accept }
+      runner.close
+    end
+
+    it "serves HTTP" do
+      runner = Xev::Runner.new(kind)
+      server = HTTP::Server.new do |context|
+        context.response.print "hi #{context.request.path} from #{context.request.remote_address}"
+      end
+      listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+      server.bind(listener)
+      spawn { server.listen }
+      client = HTTP::Client.new(Xev::Stream.connect(runner, "127.0.0.1", port(listener)))
+      client.get("/a").body.should start_with "hi /a from 127.0.0.1:"
+      client.get("/b").body.should start_with "hi /b from 127.0.0.1:"
+      client.close
+      server.close
+      runner.close
+    end
+
+    it "serves TLS" do
+      runner = Xev::Runner.new(kind)
+      context = OpenSSL::SSL::Context::Server.new
+      context.certificate_chain = "#{__DIR__}/data/cert.pem"
+      context.private_key = "#{__DIR__}/data/key.pem"
+      listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+      tls_server = OpenSSL::SSL::Server.new(listener, context)
+      spawn do
+        tls_server.accept { |client| client.puts "tls:#{client.gets}"; client.flush }
+      end
+      client_context = OpenSSL::SSL::Context::Client.insecure
+      socket = OpenSSL::SSL::Socket::Client.new(Xev::Stream.connect(runner, "127.0.0.1", port(listener)), client_context)
+      socket.puts "ping"
+      socket.flush
+      socket.gets.should eq "tls:ping"
+      socket.close
+      tls_server.close
+      runner.close
+    end
+  end
+end

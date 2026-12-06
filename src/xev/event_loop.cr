@@ -1,0 +1,837 @@
+{% if flag?("evloop=xev") %}
+  {% if compare_versions(Crystal::VERSION, "1.22.0") < 0 %}
+    {% raise "-Devloop=xev needs Crystal 1.22 or later" %}
+  {% end %}
+
+  abstract class Crystal::EventLoop
+    # :nodoc:
+    def self.backend_class
+      Xev::EventLoop
+    end
+  end
+
+  module Crystal::System::FileDescriptor
+    # Fibers waiting in `Xev::EventLoop` on this fd; closing cancels them.
+    @__xev_waiters = Atomic(Int32).new(0)
+
+    # Whether io_uring reads try `RWF_NOWAIT` first; cleared when the file
+    # system does not support it.
+    # :nodoc:
+    property? __xev_nowait = true
+
+    # :nodoc:
+    def __xev_wait(&)
+      @__xev_waiters.add(1, :sequentially_consistent)
+      begin
+        yield
+      ensure
+        @__xev_waiters.sub(1, :relaxed)
+      end
+    end
+
+    # :nodoc:
+    def __xev_waiting? : Bool
+      @__xev_waiters.get(:sequentially_consistent) > 0
+    end
+  end
+
+  module Crystal::System::Socket
+    # Fibers waiting in `Xev::EventLoop` on this fd; closing cancels them.
+    @__xev_waiters = Atomic(Int32).new(0)
+
+    # :nodoc:
+    def __xev_wait(&)
+      @__xev_waiters.add(1, :sequentially_consistent)
+      begin
+        yield
+      ensure
+        @__xev_waiters.sub(1, :relaxed)
+      end
+    end
+
+    # :nodoc:
+    def __xev_waiting? : Bool
+      @__xev_waiters.get(:sequentially_consistent) > 0
+    end
+  end
+
+  # On Linux the standard library still compiles the epoll event loop. Its
+  # timer events would call `add_timer` on any event loop; cast so they only
+  # type against `Polling`, which never runs here.
+  class Crystal::EventLoop::Polling::FiberEvent
+    def add(timeout : Time::Span, timeout_select_action : Channel::TimeoutAction? = nil) : Nil
+      now = Crystal::System::Time.instant
+      @event.wake_at = now + timeout
+      @event.timeout_select_action = timeout_select_action
+      EventLoop.current.as(Crystal::EventLoop::Polling).add_timer(pointerof(@event))
+    end
+
+    def delete : Nil
+      return unless @event.wake_at?
+
+      EventLoop.current.as(Crystal::EventLoop::Polling).delete_timer(pointerof(@event))
+      clear
+    end
+  end
+
+  class Fiber
+    # The request this fiber waits on; reused for each of its operations.
+    # :nodoc:
+    property __xev_request : Xev::EventLoop::Request?
+  end
+
+  module Xev
+    # Crystal's event loop running on a `Loop`, so `IO::FileDescriptor`,
+    # `File`, `Socket`, `sleep`, `select` timeouts and everything built on them
+    # (`HTTP::Server`, `OpenSSL::SSL::Socket`, …) run on io_uring or epoll.
+    #
+    # Selected at compile time with `-Devloop=xev`; each execution context gets
+    # its own loop. The `XEV_BACKEND` environment variable (`io_uring` or
+    # `epoll`) overrides the automatic backend choice.
+    #
+    # Fibers on any thread submit operations through a lock-free queue; the
+    # thread holding the event loop lock drives the `Loop` and resumes the
+    # fibers whose operations finished. Sockets and pipes try the system call
+    # first and only wait in the loop when it would block. On io_uring, file
+    # reads, writes and opens run asynchronously in the kernel.
+    class EventLoop < Crystal::EventLoop
+      {% unless flag?(:without_mt) %}
+        include Crystal::EventLoop::Lock
+      {% end %}
+
+      def self.default_file_blocking? : Bool
+        false
+      end
+
+      def self.default_socket_blocking? : Bool
+        false
+      end
+
+      # Returns the backend new event loops use, from `XEV_BACKEND`.
+      def self.backend : BackendKind
+        case ENV["XEV_BACKEND"]?
+        when "io_uring", "uring" then BackendKind::IoUring
+        when "epoll"             then BackendKind::Epoll
+        else                          BackendKind::Auto
+        end
+      end
+
+      # A fiber's pending operation, or a message for the loop thread.
+      # :nodoc:
+      class Request
+        enum Kind : UInt8
+          # Adds the prepared completion.
+          Submit
+          # Starts a timer for `after`.
+          Timer
+          # Runs `call` with the loop.
+          Call
+          # Cancels `target`.
+          Cancel
+          # Cancels every request waiting on `fd`.
+          CancelFd
+        end
+
+        getter completion = Completion.new
+        property kind = Kind::Submit
+        property fiber : Fiber?
+        property io : IO?
+        property fd = -1
+        property after = ::Time::Span.zero
+        property call : Proc(Loop, Nil)?
+        property target : Completion?
+        property action : Channel::TimeoutAction?
+        property result = Result.new(Op::Noop, 0)
+        property qnext : Request?
+        property fd_next : Request?
+        property? tracked = false
+        property? timeout_event = false
+        @callback : Callback?
+
+        def initialize(@owner : EventLoop, @fiber : Fiber?)
+        end
+
+        def callback : Callback
+          @callback ||= Callback.new do |_, _, result|
+            @owner.complete(self, result)
+            nil
+          end
+        end
+      end
+
+      # The event behind a `select` timeout.
+      # :nodoc:
+      class TimeoutEvent
+        include Crystal::EventLoop::Event
+
+        @armed = false
+        @used = false
+        @timer : Request
+
+        def initialize(@owner : EventLoop, @fiber : Fiber)
+          @timer = new_timer
+        end
+
+        def add(timeout : ::Time::Span, timeout_select_action : Channel::TimeoutAction? = nil) : Nil
+          delete
+          @timer = new_timer if @used
+          @used = true
+          @armed = true
+          @timer.after = timeout
+          @timer.action = timeout_select_action
+          @owner.push(@timer)
+        end
+
+        def delete : Nil
+          return unless @armed
+          @armed = false
+          cancel = Request.new(@owner, nil)
+          cancel.kind = Request::Kind::Cancel
+          cancel.target = @timer.completion
+          @owner.push(cancel)
+        end
+
+        def free : Nil
+          delete
+        end
+
+        private def new_timer : Request
+          timer = Request.new(@owner, @fiber)
+          timer.kind = Request::Kind::Timer
+          timer.timeout_event = true
+          timer
+        end
+      end
+
+      # Every open event loop, so closing an IO reaches the loop its fibers
+      # wait in.
+      @@loops = [] of EventLoop
+      @@loops_lock = Thread::Mutex.new
+
+      @loop : Loop
+      @uring : Bool
+      @wake : Async
+      @wake_c = Completion.new
+      # Requests from any thread, newest first.
+      @head = Atomic(Request?).new(nil)
+      # Whether the loop thread sleeps in the kernel and needs a wake-up.
+      @polling = Atomic(Bool).new(false)
+      # Loop thread only: fibers to resume, and waiting requests by fd.
+      @runnables = [] of Fiber
+      @spare = [] of Fiber
+      @pending = {} of Int32 => Request
+
+      def initialize(parallelism : Int32)
+        @loop = Loop.new(self.class.backend)
+        @loop.keep_registrations
+        @uring = @loop.backend.io_uring?
+        @wake = Async.new
+        @wake.wait(@loop, @wake_c) { |_, _, r| Action::Rearm if r.ok? }
+        @@loops_lock.synchronize { @@loops << self }
+      end
+
+      # Returns the backend this loop runs on.
+      def backend : BackendKind
+        @loop.backend
+      end
+
+      {% unless flag?(:without_mt) %}
+        def run(blocking : Bool, & : Fiber ->) : Nil
+          tick(blocking)
+          each_runnable { |fiber| yield fiber }
+        end
+      {% end %}
+
+      def run(blocking : Bool) : Bool
+        tick(blocking)
+        each_runnable(&.enqueue)
+        true
+      end
+
+      def interrupt : Nil
+        @wake.notify
+      end
+
+      def close : Nil
+        @@loops_lock.synchronize { @@loops.delete(self) }
+        @loop.close
+        @wake.close
+      end
+
+      def sleep(duration : ::Time::Span) : Nil
+        req = request
+        req.kind = Request::Kind::Timer
+        req.after = duration
+        submit(req)
+      end
+
+      def create_timeout_event(fiber : Fiber) : Crystal::EventLoop::Event
+        TimeoutEvent.new(self, fiber)
+      end
+
+      # Queues *req* for the loop thread. Safe from any thread.
+      # :nodoc:
+      def push(req : Request) : Nil
+        head = @head.get(:relaxed)
+        loop do
+          req.qnext = head
+          head, ok = @head.compare_and_set(head, req, :sequentially_consistent, :relaxed)
+          break if ok
+        end
+        @wake.notify if @polling.get(:sequentially_consistent) && @polling.swap(false, :sequentially_consistent)
+      end
+
+      # Called on the loop thread when *req*'s completion finishes.
+      # :nodoc:
+      def complete(req : Request, result : Result) : Nil
+        untrack(req)
+        req.result = result
+        return unless fiber = req.fiber
+        if req.timeout_event?
+          return if result.canceled?
+          if action = req.action
+            return unless action.time_expired?
+          end
+        end
+        @runnables << fiber
+      end
+
+      # File descriptors
+
+      def pipe(read_blocking : Bool?, write_blocking : Bool?) : {IO::FileDescriptor, IO::FileDescriptor}
+        r, w = Crystal::System::FileDescriptor.system_pipe
+        IO::FileDescriptor.set_blocking(r, false) unless read_blocking
+        IO::FileDescriptor.set_blocking(w, false) unless write_blocking
+        {IO::FileDescriptor.new(handle: r), IO::FileDescriptor.new(handle: w)}
+      end
+
+      def open(path : String, flags : Int32, permissions : ::File::Permissions, blocking : Bool?) : {Crystal::System::FileDescriptor::Handle, Bool} | Errno
+        path.check_no_null_byte
+        # io_uring waits on blocking descriptors without blocking the thread;
+        # epoll needs them nonblocking.
+        blocking = @uring if blocking.nil?
+        if @uring
+          req = request
+          req.kind = Request::Kind::Call
+          mode = permissions.value.to_i32
+          req.call = ->(l : Loop) { l.open(req.completion, path, flags, mode, &req.callback); nil }
+          fd = submit(req).raw
+          req.call = nil
+          return Errno.new(-fd) if fd < 0
+        else
+          fd, errno = Fiber.syscall do
+            ret = LibC.open(path, flags | LibC::O_CLOEXEC, permissions)
+            {ret, Errno.value}
+          end
+          return errno if fd == -1
+        end
+        IO::FileDescriptor.set_blocking(fd, false) unless blocking
+        {fd, blocking}
+      end
+
+      def read(file_descriptor : Crystal::System::FileDescriptor, slice : Bytes) : Int32
+        fd = file_descriptor.fd
+        if @uring
+          if n = read_nowait(file_descriptor, slice, -1_i64)
+            return n
+          end
+        else
+          loop do
+            ret = LibC.read(fd, slice, slice.size)
+            return ret.to_i32 if ret >= 0
+            errno = Errno.value
+            break if errno.eagain?
+            read_error(file_descriptor, errno) unless errno.eintr?
+          end
+        end
+        res = await_io(file_descriptor, fd, file_descriptor.@read_timeout) do |c, cb|
+          c.prepare(Op::Read, cb, fd, slice)
+        end
+        res >= 0 ? res : read_error(file_descriptor, Errno.new(-res))
+      end
+
+      def pread(file_descriptor : Crystal::System::FileDescriptor, slice : Bytes, offset : Int64) : Int32
+        fd = file_descriptor.fd
+        if @uring
+          if n = read_nowait(file_descriptor, slice, offset)
+            return n
+          end
+        else
+          loop do
+            ret = LibC.pread(fd, slice, slice.size, offset)
+            return ret.to_i32 if ret >= 0
+            errno = Errno.value
+            break if errno.eagain?
+            raise IO::Error.from_os_error("pread", errno, target: file_descriptor) unless errno.eintr?
+          end
+        end
+        res = await_io(file_descriptor, fd, file_descriptor.@read_timeout) do |c, cb|
+          c.prepare(Op::Pread, cb, fd, slice, offset: offset)
+        end
+        return res if res >= 0
+        errno = Errno.new(-res)
+        raise IO::TimeoutError.new("Read timed out") if errno.etimedout?
+        raise IO::Error.new("Closed stream") if errno.ecanceled?
+        raise IO::Error.from_os_error("pread", errno, target: file_descriptor)
+      end
+
+      def write(file_descriptor : Crystal::System::FileDescriptor, slice : Bytes) : Int32
+        fd = file_descriptor.fd
+        unless @uring
+          loop do
+            ret = LibC.write(fd, slice, slice.size)
+            return ret.to_i32 if ret >= 0
+            errno = Errno.value
+            break if errno.eagain?
+            write_error(file_descriptor, errno) unless errno.eintr?
+          end
+        end
+        res = await_io(file_descriptor, fd, file_descriptor.@write_timeout) do |c, cb|
+          c.prepare(Op::Write, cb, fd, slice)
+        end
+        res >= 0 ? res : write_error(file_descriptor, Errno.new(-res))
+      end
+
+      def wait_readable(file_descriptor : Crystal::System::FileDescriptor) : Nil
+        wait_poll(file_descriptor, PollEvents::In, file_descriptor.@read_timeout) do
+          raise IO::TimeoutError.new("Read timed out")
+        end
+      end
+
+      def wait_writable(file_descriptor : Crystal::System::FileDescriptor) : Nil
+        wait_poll(file_descriptor, PollEvents::Out, file_descriptor.@write_timeout) do
+          raise IO::TimeoutError.new("Write timed out")
+        end
+      end
+
+      def reopened(file_descriptor : Crystal::System::FileDescriptor) : Nil
+        FdGeneration.bump(file_descriptor.fd)
+        file_descriptor.__xev_nowait = true
+        cancel_waiters(file_descriptor)
+      end
+
+      def shutdown(file_descriptor : Crystal::System::FileDescriptor) : Nil
+        cancel_waiters(file_descriptor)
+      end
+
+      # Called instead of `#close` when the GC finalizes an unclosed
+      # descriptor; the number is about to be reused all the same.
+      protected def self.remove_impl(file_descriptor : Crystal::System::FileDescriptor) : Nil
+        FdGeneration.bump(file_descriptor.fd)
+      end
+
+      def close(file_descriptor : Crystal::System::FileDescriptor) : Nil
+        # Before the number can be reused; see `Loop#keep_registrations`.
+        FdGeneration.bump(file_descriptor.fd)
+        file_descriptor.file_descriptor_close
+      end
+
+      # Reads what is at hand without blocking the thread (`RWF_NOWAIT`):
+      # cached file data, or a pipe's buffer. Returns `nil` when the read has
+      # to go through the ring, which also reports any error. *offset* `-1`
+      # reads at the current position.
+      private def read_nowait(file_descriptor, slice : Bytes, offset : Int64) : Int32?
+        return unless file_descriptor.__xev_nowait?
+        iov = LibC::Iovec.new(iov_base: slice.to_unsafe.as(Void*), iov_len: slice.size)
+        ret = LibXev.preadv2(file_descriptor.fd, pointerof(iov), 1, offset, LibXev::RWF_NOWAIT)
+        return ret.to_i32 if ret >= 0
+        # tmpfs, terminals and old kernels; don't ask again for this fd.
+        errno = Errno.value
+        file_descriptor.__xev_nowait = false if errno.eopnotsupp? || errno.einval?
+        nil
+      end
+
+      private def read_error(file_descriptor, errno : Errno) : NoReturn
+        case errno
+        when .etimedout? then raise IO::TimeoutError.new("Read timed out")
+        when .ecanceled? then raise IO::Error.new("Closed stream")
+        when .ebadf?     then raise IO::Error.new("File not open for reading", target: file_descriptor)
+        else                  raise IO::Error.from_os_error("read", errno, target: file_descriptor)
+        end
+      end
+
+      private def write_error(file_descriptor, errno : Errno) : NoReturn
+        case errno
+        when .etimedout? then raise IO::TimeoutError.new("Write timed out")
+        when .ecanceled? then raise IO::Error.new("Closed stream")
+        when .ebadf?     then raise IO::Error.new("File not open for writing", target: file_descriptor)
+        else                  raise IO::Error.from_os_error("write", errno, target: file_descriptor)
+        end
+      end
+
+      # Sockets
+
+      def socket(family : ::Socket::Family, type : ::Socket::Type, protocol : ::Socket::Protocol, blocking : Bool?) : {::Socket::Handle, Bool}
+        blocking = !!blocking
+        {Crystal::System::Socket.socket(family, type, protocol, blocking), blocking}
+      end
+
+      def socketpair(type : ::Socket::Type, protocol : ::Socket::Protocol) : Tuple({::Socket::Handle, ::Socket::Handle}, Bool)
+        {Crystal::System::Socket.socketpair(type, protocol, blocking: false), false}
+      end
+
+      def read(socket : ::Socket, slice : Bytes) : Int32
+        fd = socket.fd
+        loop do
+          ret = LibC.recv(fd, slice, slice.size, LibXev::MSG_DONTWAIT)
+          return ret.to_i32 if ret >= 0
+          errno = Errno.value
+          break if errno.eagain?
+          raise IO::Error.from_os_error("read", errno, target: socket) unless errno.eintr?
+        end
+        res = await_io(socket, fd, socket.@read_timeout) do |c, cb|
+          c.prepare(Op::Recv, cb, fd, slice)
+        end
+        return res if res >= 0
+        errno = Errno.new(-res)
+        raise IO::TimeoutError.new("Read timed out") if errno.etimedout?
+        raise IO::Error.new("Closed stream") if errno.ecanceled?
+        raise IO::Error.from_os_error("read", errno, target: socket)
+      end
+
+      def write(socket : ::Socket, slice : Bytes) : Int32
+        fd = socket.fd
+        loop do
+          ret = LibC.send(fd, slice, slice.size, LibXev::MSG_DONTWAIT | LibXev::MSG_NOSIGNAL)
+          return ret.to_i32 if ret >= 0
+          errno = Errno.value
+          break if errno.eagain?
+          raise IO::Error.from_os_error("write", errno, target: socket) unless errno.eintr?
+        end
+        res = await_io(socket, fd, socket.@write_timeout) do |c, cb|
+          c.prepare(Op::Send, cb, fd, slice)
+        end
+        return res if res >= 0
+        errno = Errno.new(-res)
+        raise IO::TimeoutError.new("Write timed out") if errno.etimedout?
+        raise IO::Error.new("Closed stream") if errno.ecanceled?
+        raise IO::Error.from_os_error("write", errno, target: socket)
+      end
+
+      def wait_readable(socket : ::Socket) : Nil
+        wait_poll(socket, PollEvents::In, socket.@read_timeout) do
+          raise IO::TimeoutError.new("Read timed out")
+        end
+      end
+
+      def wait_writable(socket : ::Socket) : Nil
+        wait_poll(socket, PollEvents::Out, socket.@write_timeout) do
+          raise IO::TimeoutError.new("Write timed out")
+        end
+      end
+
+      def accept(socket : ::Socket) : {::Socket::Handle, Bool}?
+        fd = socket.fd
+        loop do
+          client = LibC.accept4(fd, nil, nil, LibC::SOCK_CLOEXEC | LibC::SOCK_NONBLOCK)
+          return {client, false} unless client == -1
+          return if socket.closed?
+          errno = Errno.value
+          break if errno.eagain?
+          raise ::Socket::Error.from_os_error("accept", errno) unless errno.eintr? || errno.econnaborted?
+        end
+        loop do
+          res = await_io(socket, fd, socket.@read_timeout) do |c, cb|
+            c.prepare(Op::Accept, cb, fd, flags: LibC::SOCK_CLOEXEC | LibC::SOCK_NONBLOCK)
+          end
+          return {res, false} if res >= 0
+          return if socket.closed?
+          errno = Errno.new(-res)
+          raise IO::TimeoutError.new("Accept timed out") if errno.etimedout?
+          raise ::Socket::Error.from_os_error("accept", errno) unless errno.eintr? || errno.econnaborted?
+        end
+      end
+
+      def connect(socket : ::Socket, address : ::Socket::Addrinfo | ::Socket::Address, timeout : ::Time::Span?) : IO::Error?
+        ret = LibC.connect(socket.fd, address, address.size)
+        return if ret == 0
+        errno = Errno.value
+        loop do
+          case errno
+          when .einprogress?, .ealready?, .eintr?
+            wait_poll(socket, PollEvents::Out, timeout) do
+              return IO::TimeoutError.new("Connect timed out")
+            end
+            return IO::Error.new("Closed stream") if socket.closed?
+            error = Crystal::System::Socket.system_error(socket.fd)
+            return if error.nil? || error.none?
+            errno = error
+          else
+            return ::Socket::ConnectError.from_os_error("connect", errno)
+          end
+        end
+      end
+
+      def send_to(socket : ::Socket, slice : Bytes, address : ::Socket::Address) : Int32
+        loop do
+          ret = LibC.sendto(socket.fd, slice.to_unsafe.as(Void*), slice.size, LibXev::MSG_DONTWAIT | LibXev::MSG_NOSIGNAL, address, address.size)
+          return ret.to_i32 unless ret == -1
+          errno = Errno.value
+          if errno.eagain?
+            wait_writable(socket)
+            check_open(socket)
+          elsif !errno.eintr?
+            raise ::Socket::Error.from_os_error("Error sending datagram to #{address}", errno)
+          end
+        end
+      end
+
+      def receive_from(socket : ::Socket, slice : Bytes) : {Int32, ::Socket::Address}
+        sockaddr = Pointer(LibC::SockaddrStorage).malloc.as(LibC::Sockaddr*)
+        copy = sockaddr.value
+        copy.sa_family = socket.family
+        sockaddr.value = copy
+        loop do
+          addrlen = LibC::SocklenT.new(sizeof(LibC::SockaddrStorage))
+          size = LibC.recvfrom(socket.fd, slice, slice.size, LibXev::MSG_DONTWAIT, sockaddr, pointerof(addrlen))
+          return {size.to_i32, ::Socket::Address.from(sockaddr, addrlen)} unless size == -1
+          errno = Errno.value
+          if errno.eagain?
+            wait_readable(socket)
+            check_open(socket)
+          elsif !errno.eintr?
+            raise IO::Error.from_os_error("recvfrom", errno, target: socket)
+          end
+        end
+      end
+
+      # Extension for kernel TLS in `OpenSSL::BIO`.
+      def recvmsg(socket : ::Socket, message : Pointer(LibC::Msghdr), flags : Int32) : Int32 | Errno
+        loop do
+          ret = LibC.recvmsg(socket.fd, message, flags | LibXev::MSG_DONTWAIT)
+          return ret.to_i32 unless ret == -1
+          errno = Errno.value
+          if errno.eagain?
+            wait_poll(socket, PollEvents::In, socket.@read_timeout) { return Errno::ETIMEDOUT }
+            return Errno::EBADF if socket.closed?
+          elsif !errno.eintr?
+            return errno
+          end
+        end
+      end
+
+      # Extension for kernel TLS in `OpenSSL::BIO`.
+      def sendmsg(socket : ::Socket, message : Pointer(LibC::Msghdr), flags : Int32) : Int32 | Errno
+        loop do
+          ret = LibC.sendmsg(socket.fd, message, flags | LibXev::MSG_DONTWAIT | LibXev::MSG_NOSIGNAL)
+          return ret.to_i32 unless ret == -1
+          errno = Errno.value
+          if errno.eagain?
+            wait_poll(socket, PollEvents::Out, socket.@write_timeout) { return Errno::ETIMEDOUT }
+            return Errno::EBADF if socket.closed?
+          elsif !errno.eintr?
+            return errno
+          end
+        end
+      end
+
+      def sendfile(socket : ::Socket, fd : Crystal::System::FileDescriptor::Handle, offset : Int64, count : Int64, flags : Int32) : Int64 | Errno
+        loop do
+          ret, sent_bytes = Crystal::System::Socket.sendfile(socket.fd, fd, offset, count, flags)
+          return sent_bytes unless ret == -1
+          case errno = Errno.value
+          when .eagain?
+            return sent_bytes if sent_bytes > 0
+            wait_poll(socket, PollEvents::Out, socket.@write_timeout) { return Errno::ETIMEDOUT }
+            return Errno::EBADF if socket.closed?
+          when .eintr?, .ebusy?
+            return sent_bytes if sent_bytes > 0
+          else
+            return errno
+          end
+        end
+      end
+
+      def shutdown(socket : ::Socket) : Nil
+        cancel_waiters(socket)
+      end
+
+      # Called instead of `#close` when the GC finalizes an unclosed socket.
+      protected def self.remove_impl(socket : ::Socket) : Nil
+        FdGeneration.bump(socket.fd)
+      end
+
+      def close(socket : ::Socket) : Nil
+        FdGeneration.bump(socket.fd)
+        socket.socket_close
+      end
+
+      # Fiber side
+
+      private def request : Request
+        fiber = Fiber.current
+        fiber.__xev_request ||= Request.new(self, fiber)
+      end
+
+      private def submit(req : Request) : Result
+        push(req)
+        Fiber.suspend
+        req.result
+      end
+
+      # Runs the operation the block prepares on the calling fiber's
+      # completion and returns its raw result. Retries when `#reopened`
+      # canceled it; returns `-ECANCELED` once *io* is closed.
+      private def await_io(io, fd : Int32, timeout : ::Time::Span?, &) : Int32
+        loop do
+          req = request
+          req.kind = Request::Kind::Submit
+          req.io = io.as(IO)
+          req.fd = fd
+          c = req.completion
+          yield c, req.callback
+          c.timeout_ns = timeout if timeout
+          result = io.__xev_wait { submit(req) }
+          req.io = nil
+          raw = result.raw
+          return raw unless raw == -Errno::ECANCELED.value && !io.closed?
+        end
+      end
+
+      # Waits until *io* is ready for *events*; yields on timeout.
+      private def wait_poll(io, events : PollEvents, timeout : ::Time::Span?, &) : Nil
+        fd = io.fd
+        res = await_io(io, fd, timeout) do |c, cb|
+          c.prepare(Op::Poll, cb, fd, flags: events.value)
+        end
+        yield if res == -Errno::ETIMEDOUT.value
+      end
+
+      private def check_open(io) : Nil
+        raise IO::Error.new("Closed stream") if io.closed?
+      end
+
+      # Wakes the fibers waiting on *io* so a close or reopen can proceed.
+      private def cancel_waiters(io) : Nil
+        # Pairs with the increment in `__xev_wait`: either this sees the
+        # waiter, or the loop sees the closed IO when the request arrives.
+        Atomic::Ops.fence(:sequentially_consistent, false)
+        return unless io.__xev_waiting?
+        # The fibers may wait in the event loop of any execution context.
+        fd = io.fd
+        @@loops_lock.synchronize do
+          @@loops.each do |event_loop|
+            req = Request.new(event_loop, nil)
+            req.kind = Request::Kind::CancelFd
+            req.fd = fd
+            event_loop.push(req)
+          end
+        end
+      end
+
+      # Loop thread
+
+      private def tick(blocking : Bool) : Nil
+        drain
+        if blocking && @runnables.empty?
+          @polling.set(true, :sequentially_consistent)
+          if @head.get(:sequentially_consistent).nil?
+            @loop.run(:once)
+          else
+            @loop.run(:no_wait)
+          end
+          @polling.set(false, :relaxed)
+          @loop.run(:no_wait) if drain
+        else
+          @loop.run(:no_wait)
+        end
+      end
+
+      private def each_runnable(&) : Nil
+        return if @runnables.empty?
+        fibers = @runnables
+        @runnables = @spare
+        begin
+          fibers.each { |fiber| yield fiber }
+        ensure
+          fibers.clear
+          @spare = fibers
+        end
+      end
+
+      # Dispatches the queued requests in arrival order. Returns whether there
+      # were any.
+      private def drain : Bool
+        head = @head.swap(nil, :acquire)
+        return false unless head
+        prev = nil
+        while req = head
+          head = req.qnext
+          req.qnext = prev
+          prev = req
+        end
+        while req = prev
+          prev = req.qnext
+          req.qnext = nil
+          dispatch(req)
+        end
+        true
+      end
+
+      private def dispatch(req : Request) : Nil
+        c = req.completion
+        case req.kind
+        in .submit?
+          if (io = req.io) && io.closed?
+            complete(req, Result.new(c.op, -Errno::ECANCELED.value))
+          else
+            track(req) if io
+            @loop.add(c)
+          end
+        in .timer?
+          @loop.update_now
+          @loop.timer(c, req.after, &req.callback)
+        in .call?
+          req.call.try &.call(@loop)
+        in .cancel?
+          target = req.target
+          @loop.cancel(target, c) { nil } if target && !target.state.dead?
+        in .cancel_fd?
+          cancel_fd(req.fd)
+        end
+      rescue ex
+        complete(req, Result.new(req.completion.op, -Errno::EINVAL.value))
+      end
+
+      private def cancel_fd(fd : Int32) : Nil
+        req = @pending[fd]?
+        while req
+          following = req.fd_next
+          c = req.completion
+          @loop.cancel(c, Completion.new) { nil } unless c.state.dead?
+          req = following
+        end
+      end
+
+      private def track(req : Request) : Nil
+        req.fd_next = @pending[req.fd]?
+        @pending[req.fd] = req
+        req.tracked = true
+      end
+
+      private def untrack(req : Request) : Nil
+        return unless req.tracked?
+        req.tracked = false
+        fd = req.fd
+        following = req.fd_next
+        req.fd_next = nil
+        head = @pending[fd]?
+        if head.same?(req)
+          if following
+            @pending[fd] = following
+          else
+            @pending.delete(fd)
+          end
+        else
+          while head
+            if head.fd_next.same?(req)
+              head.fd_next = following
+              break
+            end
+            head = head.fd_next
+          end
+        end
+      end
+    end
+  end
+{% end %}

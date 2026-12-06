@@ -12,14 +12,14 @@ module Xev
     # Returns the maximum number of threads.
     getter size : Int32
 
-    @context : Fiber::ExecutionContext::Parallel
+    @context : Fiber::ExecutionContext::Parallel?
+    @mutex = Thread::Mutex.new
 
     # Creates a pool of at most *size* threads.
     #
     # Raises `ArgumentError` when *size* is less than one.
     def initialize(@size : Int32 = 4)
       raise ArgumentError.new("thread pool size must be positive") if size < 1
-      @context = Fiber::ExecutionContext::Parallel.new("xev-pool", size)
     end
 
     private DEFAULT = new
@@ -30,7 +30,15 @@ module Xev
     end
 
     protected def spawn(&block : ->) : Nil
-      @context.spawn(name: "xev-task", &block)
+      context.spawn(name: "xev-task", &block)
+    end
+
+    # The context starts on first use: with `-Devloop=xev` every context
+    # creates a `Loop`, whose default pool must not need a context yet.
+    private def context : Fiber::ExecutionContext::Parallel
+      @mutex.synchronize do
+        @context ||= Fiber::ExecutionContext::Parallel.new("xev-pool", @size)
+      end
     end
   end
 end

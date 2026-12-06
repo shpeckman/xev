@@ -260,6 +260,82 @@ module Xev
       outcome.not_nil!
     end
 
+    # Runs *block* in a new fiber and returns its `Future`, whose
+    # `Future#cancel` cancels the operation of this runner that fiber waits
+    # on at the time.
+    #
+    # ```
+    # runner = Xev::Runner.new
+    # page = runner.async { runner.read(fd, buffer).value }
+    # # … other work …
+    # page.await # => bytes read
+    # ```
+    def async(name : String? = nil, &block : -> T) : Future(T) forall T
+      future = Future(T).new
+      fiber = spawn(name: name) { future.complete { block.call } }
+      future.attach(fiber) do
+        cancel(fiber)
+      rescue RuntimeError
+        # A closed runner already canceled its operations.
+      end
+      future
+    end
+
+    # :nodoc:
+    # The operations of one `Stream` or `Listener`, so closing it cancels
+    # them. `ops` is only touched on the loop thread.
+    class Group
+      @closed = Atomic(Bool).new(false)
+      getter ops = [] of Completion
+
+      def closed? : Bool
+        @closed.get(:acquire)
+      end
+
+      # Marks the group closed; returns whether it was open.
+      def close : Bool
+        !@closed.swap(true, :acquire_release)
+      end
+    end
+
+    # Like `#await`, for an operation of *group*: fails with `ECANCELED`
+    # without starting once the group is closed.
+    protected def await(group : Group, &op : Loop, Completion, Callback ->) : Result
+      await do |l, c, cb|
+        if group.closed?
+          cb.call(l, c, Result.new(Op::Noop, -Errno::ECANCELED.value))
+        else
+          group.ops << c
+          begin
+            op.call(l, c, Callback.new do |loop, comp, r|
+              group.ops.delete(comp)
+              cb.call(loop, comp, r)
+            end)
+          rescue ex
+            group.ops.delete(c)
+            raise ex
+          end
+        end
+      end
+    end
+
+    # Closes *group* and cancels its operations in flight. Operations of the
+    # group submitted later fail with `ECANCELED`. Returns `false` when the
+    # group was already closed.
+    protected def close(group : Group) : Bool
+      return false unless group.close
+      begin
+        post do |l|
+          group.ops.each do |c|
+            l.cancel(c, Completion.new) { nil } if c.state.active? || c.state.adding?
+          end
+        end
+      rescue RuntimeError
+        # The runner closed, which cancels everything anyway.
+      end
+      true
+    end
+
     # Hands *op* to the loop thread and suspends until its callback runs.
     private def await(&op : Loop, Completion, Callback ->) : Result
       done = Channel(Result | Exception).new(1)

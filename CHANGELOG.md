@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-06
+
+### Added
+
+- `Xev::EventLoop`, Crystal's event loop on xev, selected with
+  `-Devloop=xev` (Crystal 1.22+): standard library sockets, files, pipes,
+  `sleep` and `select` timeouts run on io_uring or epoll, with
+  `XEV_BACKEND` to pick one. Works with `-Dpreview_mt` and execution
+  contexts. Sockets stay registered with epoll between waits, and on
+  io_uring file reads try `RWF_NOWAIT` before going through the ring.
+- `Xev::Future`, with `Xev.async` and `Runner#async`: `await`,
+  `await(timeout)`, `cancel` (cancels the runner operation the fiber waits
+  on), `resolve` and `reject`.
+- `Xev::Stream`, a buffered `IO` over a runner, for TCP, Unix sockets,
+  pipes and files, with read and write timeouts; `Xev::Listener`, a
+  `Socket::Server` accepting streams, for `HTTP::Server` and
+  `OpenSSL::SSL::Server`. Socket and nonblocking pipe operations try the
+  system call on the calling thread before going through the runner.
+
+### Changed
+
+- `ThreadPool` starts its execution context on first use.
+
+### Fixed
+
+- TLS over an `IO` other than `Socket` no longer raises `TypeCastError` on
+  Crystal releases that enable kernel TLS by default.
+
 ## [1.1.1] - 2026-12-05
 
 ### Changed
@@ -76,6 +104,7 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
+[1.2.0]: https://github.com/shpeckman/xev/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/shpeckman/xev/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/shpeckman/xev/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/shpeckman/xev/compare/v1.0.1...v1.0.2

@@ -21,11 +21,14 @@ require "./xev/signal"
 require "./xev/inotify"
 require "./xev/dns"
 require "./xev/runner"
+require "./xev/future"
+require "./xev/stream"
+require "./xev/event_loop"
 
 # Callback-based event loop on io_uring and epoll, ported from libxev.
 #
 # See `Loop` for the entry point.
 module Xev
   # Version of this shard.
-  VERSION = "1.1.1"
+  VERSION = "1.2.0"
 end

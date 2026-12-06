@@ -3,6 +3,8 @@
 lib LibXev
   SYS_PIDFD_OPEN = 434
 
+  MSG_DONTWAIT    =       0x40
+  RWF_NOWAIT      =       0x08
   MSG_NOSIGNAL    =     0x4000
   F_DUPFD_CLOEXEC =       1030
   P_PIDFD         =          3
@@ -188,6 +190,14 @@ lib LibXev
     target : Void*
   end
 
+  struct Pollfd
+    fd : LibC::Int
+    events : LibC::Short
+    revents : LibC::Short
+  end
+
+  fun preadv2(fd : LibC::Int, iov : LibC::Iovec*, iovcnt : LibC::Int, offset : LibC::OffT, flags : LibC::Int) : LibC::SSizeT
+  fun poll(fds : Pollfd*, nfds : LibC::ULong, timeout : LibC::Int) : LibC::Int
   fun inotify_init1(flags : LibC::Int) : LibC::Int
   fun inotify_add_watch(fd : LibC::Int, path : LibC::Char*, mask : UInt32) : LibC::Int
   fun inotify_rm_watch(fd : LibC::Int, wd : LibC::Int) : LibC::Int

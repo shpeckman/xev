@@ -78,6 +78,14 @@ module Xev
       update_now
     end
 
+    # :nodoc:
+    # Keeps fds registered with epoll between operations; does nothing on
+    # io_uring. Whoever closes an fd this loop waited on must call
+    # `FdGeneration.bump` first. Used by `EventLoop`.
+    def keep_registrations : Nil
+      @impl.as?(Backend::Epoll).try &.keep_registrations
+    end
+
     # Returns the io_uring setup flags in effect; `UringSetup::None` on epoll.
     def uring_setup : UringSetup
       @impl.as?(Backend::Uring).try(&.setup) || UringSetup::None

@@ -5,9 +5,19 @@ Callback-based event loop for Crystal on Linux, ported from
 to epoll when io_uring is unavailable or disabled.
 
 xev is a proactor: you submit an operation with a `Completion` and a block, and
-the block runs when the operation has finished. It does not use Crystal's fiber
-scheduler or event loop; `Loop#run` blocks the calling thread until no work
-remains.
+the block runs when the operation has finished. `Loop#run` blocks the calling
+thread until no work remains.
+
+On top of the loop, xev offers three ways to use it from fibers:
+
+- `Xev::Runner` runs a loop on its own thread; its operations suspend only
+  the calling fiber. `runner.async { … }` returns an `Xev::Future`.
+- `Xev::Stream` is a buffered `IO` over a runner and `Xev::Listener` a
+  `Socket::Server`, so `gets`, `HTTP::Server`, `HTTP::Client` and
+  `OpenSSL::SSL` work on them.
+- Built with `-Devloop=xev`, Crystal's own event loop runs on xev: standard
+  library sockets, files, `sleep` and `select` use io_uring or epoll without
+  code changes.
 
 ## Installation
 
@@ -41,7 +51,20 @@ loop.run
 loop.close
 ```
 
-See `examples/` for a timer and a TCP echo server.
+With fibers:
+
+```crystal
+require "xev"
+require "http/server"
+
+runner = Xev::Runner.new
+server = HTTP::Server.new { |context| context.response.print "hello" }
+server.bind Xev::Listener.tcp(runner, "127.0.0.1", 8080)
+server.listen
+```
+
+See `examples/` for a timer, a TCP echo server, futures, an HTTP server on
+streams and the standard library on the xev event loop.
 
 ## Guides
 
@@ -53,13 +76,16 @@ See `examples/` for a timer and a TCP echo server.
   `splice`, `sendfile`, the thread pool and DNS
 - [io_uring features](guides/io_uring.rst): multishot, buffer rings,
   zero-copy send, registered files and setup flags
-- [Fibers](guides/fibers.rst): `Xev::Runner`
+- [Fibers](guides/fibers.rst): `Xev::Runner`, futures and streams
+- [The Crystal event loop](guides/event_loop.rst): `-Devloop=xev`
 - [Benchmarks](guides/benchmarks.rst)
 
 ## Caveats
 
 - Inside a raw `Thread.new`, use `Thread.sleep` rather than `sleep`: `sleep`
   needs a Crystal event loop that `Loop#run` does not drive.
+- `-Devloop=xev` needs Crystal 1.22 or later; the rest of the shard works
+  from 1.21.
 - Closing an fd does not finish the operations waiting on it, as in libxev:
   epoll silently drops the registration and io_uring keeps the file open, so
   the completion stays active and `run(:until_done)` never returns. Cancel

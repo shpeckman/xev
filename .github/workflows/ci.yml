@@ -20,6 +20,11 @@ jobs:
         run: crystal tool format --check src spec examples bench
       - name: Specs
         run: crystal spec --order random
+      - name: Specs on the xev event loop
+        if: matrix.crystal == 'latest'
+        run: |
+          XEV_BACKEND=io_uring crystal spec -Devloop=xev --order random
+          XEV_BACKEND=epoll crystal spec -Devloop=xev --order random
       - name: Examples and benchmarks
         run: for f in examples/*.cr bench/*.cr; do crystal build --no-codegen "$f" || exit 1; done
       - name: Docs

@@ -236,9 +236,10 @@ module Xev
     POLLING       = 1_u16 << 10
     FAILED        = 1_u16 << 11
     WIDE_ADDRESS  = 1_u16 << 12
+    WATCHED       = 1_u16 << 13
 
     # Bits that describe one submission; cleared each time it starts.
-    TRANSIENT = STOPPING | LINKED | OP_DONE | TIMED_OUT | NOTIF_PENDING | POLLING | FAILED
+    TRANSIENT = STOPPING | LINKED | OP_DONE | TIMED_OUT | NOTIF_PENDING | POLLING | FAILED | WATCHED
 
     # Typed declarations are laid out in order: small fields first, the
     # per-operation union last.
@@ -321,7 +322,7 @@ module Xev
       @timeout
     end
 
-    {% for bit in %w(queued pooled multishot stopping linked op_done timed_out zerocopy notif_pending ring polling failed) %}
+    {% for bit in %w(queued pooled multishot stopping linked op_done timed_out zerocopy notif_pending ring polling failed watched) %}
       protected def {{bit.id}} : Bool
         @bits & {{bit.upcase.id}} != 0
       end

@@ -1,12 +1,66 @@
 module Xev
   # :nodoc:
+  # Counts the closes of each fd number, so a persistent epoll registration
+  # notices that the fd it watches was closed and the number reused.
+  # `EventLoop` bumps it before it closes or reopens an fd.
+  module FdGeneration
+    private PAGE  = 4096
+    private PAGES = 1024
+
+    @@pages = Pointer(Pointer(UInt32)).malloc(PAGES)
+
+    # Returns the generation of *fd*, or `nil` when *fd* is out of range.
+    def self.get(fd : Int32) : UInt32?
+      return unless 0 <= fd < PAGE * PAGES
+      page = Atomic::Ops.load(@@pages + fd // PAGE, :acquire, false)
+      page ? Atomic::Ops.load(page + fd % PAGE, :acquire, false) : 0_u32
+    end
+
+    def self.bump(fd : Int32) : Nil
+      return unless 0 <= fd < PAGE * PAGES
+      slot = @@pages + fd // PAGE
+      page = Atomic::Ops.load(slot, :acquire, false)
+      unless page
+        fresh = Pointer(UInt32).malloc(PAGE)
+        page, installed = Atomic::Ops.cmpxchg(slot, Pointer(UInt32).null, fresh, :sequentially_consistent, :sequentially_consistent)
+        page = fresh if installed
+      end
+      Atomic::Ops.atomicrmw(:add, page + fd % PAGE, 1_u32, :sequentially_consistent, false)
+    end
+  end
+
+  # :nodoc:
   # epoll backend. Completions wait for readiness, then `Completion#perform`
   # runs the syscall. Timers live in a pairing heap, operation timeouts in a
   # binary heap with lazy deletion. Regular files, which epoll rejects, and
   # file system operations run on the thread pool. A second operation on an
   # already registered fd registers a dup(2) of it.
+  #
+  # With `#keep_registrations`, reads, writes, accepts and polls instead
+  # share one edge-triggered registration per fd that stays until the fd is
+  # closed, like the standard library's event loop: no `epoll_ctl` per
+  # operation. Waiting operations queue on the fd and run in order when it
+  # becomes ready, until one would block.
   class Backend::Epoll < Backend
     private EVENTS = 128
+
+    # The persistent registration of one fd.
+    private class Watch
+      getter readers = Deque(Completion).new
+      getter writers = Deque(Completion).new
+      property generation = 0_u32
+      property? registered = false
+      # The fd cannot be watched (a blocking fd or a regular file); its
+      # operations register on their own.
+      property? unwatchable = false
+      # The fd became ready while nothing waited, so the next operation
+      # tries first. Only set while the matching queue is empty.
+      property? readable = false
+      property? writable = false
+    end
+
+    @persistent = false
+    @watches = [] of Watch?
 
     @fd : Int32
     @events : Pointer(LibC::EpollEvent)
@@ -27,6 +81,12 @@ module Xev
 
     def submit(c : Completion) : Nil
       @submissions.push(c)
+    end
+
+    # Keeps fds registered between operations; see the class description.
+    # The owner must call `FdGeneration.bump` before closing an fd.
+    def keep_registrations : Nil
+      @persistent = true
     end
 
     def reschedule(c : Completion, deadline : LibUring::KernelTimespec) : Bool
@@ -62,6 +122,11 @@ module Xev
         data = @events[i].data.u64
         if data == 0
           drain_wakeup
+          next
+        end
+        if data & 1 == 1
+          w = @watches[(data >> 1) & 0x7fff_ffff]?
+          serve(loop, w, @events[i].events) if w && w.registered? && w.generation == (data >> 32)
           next
         end
         c = Pointer(Void).new(data).as(Completion)
@@ -105,6 +170,7 @@ module Xev
 
     private def start(loop : Loop, c : Completion) : Nil
       c.state = State::Active
+      return if @persistent && start_watched(loop, c)
       case c.op
       in .noop?
         loop.complete(c, 0)
@@ -136,6 +202,121 @@ module Xev
         raise "BUG: loop hook reached the backend"
       end
       arm_timeout(loop, c) if c.timeout_ns > 0
+    end
+
+    # Starts *c* on the persistent registration of its fd. Returns `false`
+    # when *c* must register on its own.
+    private def start_watched(loop : Loop, c : Completion) : Bool
+      return false if c.ring || c.multishot || c.zerocopy
+      reading = case c.op
+                when .read?, .recv?, .accept? then true
+                when .write?, .send?          then false
+                when .poll?
+                  case c.flags
+                  when PollEvents::In.value  then true
+                  when PollEvents::Out.value then false
+                  else                            return false
+                  end
+                else
+                  return false
+                end
+      fd = c.fd
+      return false unless generation = FdGeneration.get(fd)
+      (fd + 1 - @watches.size).times { @watches << nil }
+      w = @watches[fd] ||= Watch.new
+      if w.generation != generation
+        # The fd was closed since it was registered: start over.
+        strand(loop, w.readers)
+        strand(loop, w.writers)
+        w.registered = w.unwatchable = w.readable = w.writable = false
+        w.generation = generation
+      end
+      return false if w.unwatchable? || !(w.registered? || watch(w, fd))
+
+      # Never block the loop thread, whatever the fd's mode.
+      c.flags |= LibXev::MSG_DONTWAIT if c.op.recv? || c.op.send?
+      if reading ? w.readable? : w.writable?
+        res = perform_watched(c)
+        unless res == -Errno::EAGAIN.value
+          # Stays set: the fd may still be ready for the next operation.
+          loop.complete(c, res)
+          return true
+        end
+        reading ? (w.readable = false) : (w.writable = false)
+      end
+      c.watched = true
+      (reading ? w.readers : w.writers).push(c)
+      arm_timeout(loop, c) if c.timeout_ns > 0
+      true
+    end
+
+    # Registers *fd* for edge-triggered readiness. Returns `false` when it
+    # cannot be watched.
+    private def watch(w : Watch, fd : Int32) : Bool
+      mode = LibC.fcntl(fd, LibC::F_GETFL)
+      return false if mode < 0
+      if mode & LibC::O_NONBLOCK == 0
+        # Running operations until they would block would block the thread.
+        w.unwatchable = true
+        return false
+      end
+      ev = LibC::EpollEvent.new
+      ev.events = LibC::EPOLLIN | LibC::EPOLLOUT | LibC::EPOLLRDHUP | LibC::EPOLLET
+      ev.data.u64 = (w.generation.to_u64 << 32) | (fd.to_u64 << 1) | 1_u64
+      if LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_ADD, fd, pointerof(ev)) == 0
+        w.registered = true
+        return true
+      end
+      # EPERM: a regular file. EEXIST: an operation registered it on its own.
+      errno = Errno.value
+      w.unwatchable = true if errno.eperm? || errno.eexist?
+      false
+    end
+
+    # Runs the operations waiting on *w* that its new readiness *events*
+    # allow.
+    private def serve(loop : Loop, w : Watch, events : UInt32) : Nil
+      if events & (LibC::EPOLLIN | LibC::EPOLLRDHUP | LibC::EPOLLHUP | LibC::EPOLLERR) != 0
+        serve(loop, w, w.readers) { w.readable = true }
+      end
+      if events & (LibC::EPOLLOUT | LibC::EPOLLHUP | LibC::EPOLLERR) != 0
+        serve(loop, w, w.writers) { w.writable = true }
+      end
+    end
+
+    # Runs the operations of *queue* in order until one would block; yields
+    # when none is left, as the fd may still be ready. A rearmed operation
+    # is resubmitted, so it runs again next tick at the earliest.
+    private def serve(loop : Loop, w : Watch, queue : Deque(Completion), &) : Nil
+      while c = queue.first?
+        res = perform_watched(c)
+        return if res == -Errno::EAGAIN.value
+        queue.shift
+        c.watched = false
+        loop.complete(c, res)
+      end
+      yield
+    end
+
+    private def perform_watched(c : Completion) : Int32
+      while true
+        if c.op.poll?
+          pfd = LibXev::Pollfd.new(fd: c.fd, events: c.flags.to_i16!)
+          n = LibXev.poll(pointerof(pfd), 1, 0)
+          res = n < 0 ? -Errno.value.value : (n == 0 ? -Errno::EAGAIN.value : pfd.revents.to_i32!)
+        else
+          res = c.perform
+        end
+        return res unless res == -Errno::EINTR.value
+      end
+    end
+
+    # Cancels the operations left waiting on an fd that was closed.
+    private def strand(loop : Loop, queue : Deque(Completion)) : Nil
+      while c = queue.shift?
+        c.watched = false
+        loop.complete(c, -Errno::ECANCELED.value)
+      end
     end
 
     # The fd whose readiness *c* waits for: the output side of a sendfile.
@@ -170,7 +351,13 @@ module Xev
     end
 
     private def unregister(c : Completion) : Nil
-      if (dup = c.dup_fd) >= 0
+      if c.watched
+        c.watched = false
+        if w = @watches[c.fd]?
+          w.readers.delete(c)
+          w.writers.delete(c)
+        end
+      elsif (dup = c.dup_fd) >= 0
         LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_DEL, dup, nil)
         LibC.close(dup)
         c.dup_fd = -1
