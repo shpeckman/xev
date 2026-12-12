@@ -18,13 +18,16 @@ lib LibUring
   IORING_SETUP_R_DISABLED    = 1_u32 << 6
   IORING_SETUP_SUBMIT_ALL    = 1_u32 << 7
   IORING_SETUP_COOP_TASKRUN  = 1_u32 << 8
+  IORING_SETUP_TASKRUN_FLAG  = 1_u32 << 9
   IORING_SETUP_SINGLE_ISSUER = 1_u32 << 12
   IORING_SETUP_DEFER_TASKRUN = 1_u32 << 13
 
   IORING_SQ_NEED_WAKEUP = 1_u32
+  IORING_SQ_TASKRUN     = 4_u32
 
-  IORING_ENTER_GETEVENTS = 1_u32
-  IORING_ENTER_SQ_WAKEUP = 2_u32
+  IORING_ENTER_GETEVENTS       =  1_u32
+  IORING_ENTER_SQ_WAKEUP       =  2_u32
+  IORING_ENTER_REGISTERED_RING = 16_u32
 
   IORING_TIMEOUT_ABS = 1_u32
 
@@ -37,6 +40,10 @@ lib LibUring
   IORING_REGISTER_ENABLE_RINGS = 12_u32
   IORING_REGISTER_PBUF_RING    = 22_u32
   IORING_UNREGISTER_PBUF_RING  = 23_u32
+  IORING_REGISTER_RING_FDS     = 20_u32
+  IORING_UNREGISTER_RING_FDS   = 21_u32
+  IORING_REGISTER_NAPI         = 27_u32
+  IORING_UNREGISTER_NAPI       = 28_u32
   IO_URING_OP_SUPPORTED        =  1_u16
   PROBE_OPS                    =     64
 
@@ -54,43 +61,54 @@ lib LibUring
   IORING_RECV_MULTISHOT   = 2_u16
   IORING_FSYNC_DATASYNC   = 1_u32
 
-  OP_NOP            =  0_u8
-  OP_READV          =  1_u8
-  OP_WRITEV         =  2_u8
-  OP_FSYNC          =  3_u8
-  OP_READ_FIXED     =  4_u8
-  OP_WRITE_FIXED    =  5_u8
-  OP_POLL_ADD       =  6_u8
-  OP_SENDMSG        =  9_u8
-  OP_RECVMSG        = 10_u8
-  OP_TIMEOUT        = 11_u8
-  OP_TIMEOUT_REMOVE = 12_u8
-  OP_ACCEPT         = 13_u8
-  OP_ASYNC_CANCEL   = 14_u8
-  OP_LINK_TIMEOUT   = 15_u8
-  OP_CONNECT        = 16_u8
-  OP_FALLOCATE      = 17_u8
-  OP_OPENAT         = 18_u8
-  OP_CLOSE          = 19_u8
-  OP_FILES_UPDATE   = 20_u8
-  OP_STATX          = 21_u8
-  OP_READ           = 22_u8
-  OP_WRITE          = 23_u8
-  OP_SEND           = 26_u8
-  OP_RECV           = 27_u8
-  OP_SPLICE         = 30_u8
-  OP_SHUTDOWN       = 34_u8
-  OP_RENAMEAT       = 35_u8
-  OP_UNLINKAT       = 36_u8
-  OP_MKDIRAT        = 37_u8
-  OP_SOCKET         = 45_u8
-  OP_SEND_ZC        = 47_u8
-  OP_READ_MULTISHOT = 49_u8
-  OP_FUTEX_WAIT     = 51_u8
-  OP_FUTEX_WAKE     = 52_u8
-  OP_FTRUNCATE      = 55_u8
-  OP_BIND           = 56_u8
-  OP_LISTEN         = 57_u8
+  OP_NOP             =  0_u8
+  OP_READV           =  1_u8
+  OP_WRITEV          =  2_u8
+  OP_FSYNC           =  3_u8
+  OP_READ_FIXED      =  4_u8
+  OP_WRITE_FIXED     =  5_u8
+  OP_POLL_ADD        =  6_u8
+  OP_SYNC_FILE_RANGE =  8_u8
+  OP_SENDMSG         =  9_u8
+  OP_RECVMSG         = 10_u8
+  OP_TIMEOUT         = 11_u8
+  OP_TIMEOUT_REMOVE  = 12_u8
+  OP_ACCEPT          = 13_u8
+  OP_ASYNC_CANCEL    = 14_u8
+  OP_LINK_TIMEOUT    = 15_u8
+  OP_CONNECT         = 16_u8
+  OP_FALLOCATE       = 17_u8
+  OP_OPENAT          = 18_u8
+  OP_CLOSE           = 19_u8
+  OP_FILES_UPDATE    = 20_u8
+  OP_STATX           = 21_u8
+  OP_READ            = 22_u8
+  OP_WRITE           = 23_u8
+  OP_FADVISE         = 24_u8
+  OP_SEND            = 26_u8
+  OP_RECV            = 27_u8
+  OP_OPENAT2         = 28_u8
+  OP_SPLICE          = 30_u8
+  OP_TEE             = 33_u8
+  OP_SHUTDOWN        = 34_u8
+  OP_RENAMEAT        = 35_u8
+  OP_UNLINKAT        = 36_u8
+  OP_MKDIRAT         = 37_u8
+  OP_SYMLINKAT       = 38_u8
+  OP_LINKAT          = 39_u8
+  OP_FSETXATTR       = 41_u8
+  OP_SETXATTR        = 42_u8
+  OP_FGETXATTR       = 43_u8
+  OP_GETXATTR        = 44_u8
+  OP_SOCKET          = 45_u8
+  OP_SEND_ZC         = 47_u8
+  OP_SENDMSG_ZC      = 48_u8
+  OP_READ_MULTISHOT  = 49_u8
+  OP_FUTEX_WAIT      = 51_u8
+  OP_FUTEX_WAKE      = 52_u8
+  OP_FTRUNCATE       = 55_u8
+  OP_BIND            = 56_u8
+  OP_LISTEN          = 57_u8
 
   # futex2 flags of the futex opcodes: 32-bit word, process-private.
   FUTEX2_SIZE_U32        =            0x02
@@ -170,6 +188,21 @@ lib LibUring
     resv : UInt16
     resv2 : UInt32[3]
     ops : ProbeOp[64]
+  end
+
+  struct RsrcUpdate
+    offset : UInt32
+    resv : UInt32
+    data : UInt64
+  end
+
+  struct Napi
+    busy_poll_to : UInt32
+    prefer_busy_poll : UInt8
+    opcode : UInt8
+    pad : UInt8[2]
+    op_param : UInt32
+    resv : UInt32
   end
 
   struct BufReg

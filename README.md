@@ -29,7 +29,8 @@ Crystal's standard library has event loops of its own, io_uring included
   other loops or C libraries. `Crystal::EventLoop` is internal and serves
   fibers only.
 - **A shared I/O thread.** `Xev::Runner` runs a loop on its own thread, which
-  fibers of any execution context wait on. The standard library runs one loop
+  fibers of any execution context wait on; `Xev::RunnerPool` spreads fibers
+  and listeners over one runner per core. The standard library runs one loop
   per scheduler.
 - **Futures.** `runner.async` and `Xev.async` return an `Xev::Future` with
   `await(timeout)` and `cancel`, combined with `Future.all`, `Future.any`
@@ -40,8 +41,9 @@ Crystal's standard library has event loops of its own, io_uring included
   included. The standard library cancels by closing the fd and times out only
   reads, writes and connects.
 - **File system calls, blocking work and DNS off the thread.** `stat`,
-  `fstat`, `fsync`, `rename`, `unlink` and `mkdir` run on io_uring or the
-  loop's thread pool; `work` runs a blocking task on the pool and DNS runs
+  `fstat`, `fsync`, `rename`, `unlink`, `mkdir`, `link`, `symlink`,
+  `getxattr`, `setxattr`, `fadvise` and `sync_file_range` run on io_uring or
+  the loop's thread pool; `work` runs a blocking task on the pool and DNS runs
   `getaddrinfo` there. The standard library makes these calls on the
   scheduler's thread, which blocks it.
 - **Watchers.** `Inotify` for file and directory changes, `Process` for child
@@ -49,10 +51,11 @@ Crystal's standard library has event loops of its own, io_uring included
   cross-thread wake-ups, and `File` with ordered `WriteQueue` writes over any
   fd, ptys included.
 - **io_uring features.** Multishot `accept` and `recv`, `BufferRing`,
-  zero-copy `send`, `register_fd` and `register_buffers`.
+  zero-copy `send` and `sendmsg`, `register_fd`, `register_buffers` and NAPI
+  busy polling.
 - **Socket calls.** `recvmsg` and `sendmsg` with your own `Msghdr`, for
   several buffers and control messages such as `SCM_RIGHTS`; `splice` between
-  any two fds; full Unix peer paths on `accept` and `recvmsg`.
+  any two fds and `tee` between pipes; `open` with openat2 `resolve:` limits; full Unix peer paths on `accept` and `recvmsg`.
 - **The backend at runtime.** `:auto` falls back to epoll where io_uring is
   unavailable (seccomp, containers, old kernels), and `XEV_BACKEND` switches
   backends without a rebuild; io_uring works from Linux 5.11. The standard
@@ -120,8 +123,9 @@ The API reference is at <https://shpeckman.github.io/xev/>.
 - [Files and blocking work](guides/files.rst): file system operations,
   `splice`, `sendfile`, the thread pool and DNS
 - [io_uring features](guides/io_uring.rst): multishot, buffer rings,
-  zero-copy send, registered files and setup flags
-- [Fibers](guides/fibers.rst): `Xev::Runner`, futures and streams
+  zero-copy send, registered files, setup flags and busy polling
+- [Fibers](guides/fibers.rst): `Xev::Runner`, `Xev::RunnerPool`, futures and
+  streams
 - [The Crystal event loop](guides/event_loop.rst): `-Devloop=xev`
 - [Benchmarks](guides/benchmarks.rst)
 

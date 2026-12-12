@@ -71,6 +71,12 @@ module Xev
     def unregister_buffers : Nil
     end
 
+    # Sets NAPI busy polling; see `Loop#busy_poll`. Returns `false` when
+    # unsupported.
+    def busy_poll(timeout : Time::Span?, prefer : Bool) : Bool
+      false
+    end
+
     # Releases kernel resources.
     abstract def close : Nil
 

@@ -243,5 +243,26 @@ require "http/client"
       output = Process.run("echo", ["child"], output: :pipe) { |process| process.output.gets_to_end }
       output.should eq "child\n"
     end
+
+    it "keeps other fibers running while names resolve" do
+      done = Channel(Nil).new
+      ticks = 0
+      spawn do
+        5.times { sleep 1.millisecond; ticks += 1 }
+        done.send(nil)
+      end
+      10.times { Socket::Addrinfo.resolve("localhost", 80, type: :stream).should_not be_empty }
+      done.receive
+      ticks.should eq 5
+    end
+
+    it "reports failed lookups" do
+      expect_raises(Socket::Addrinfo::Error) do
+        Socket::Addrinfo.resolve("localhost", 70000, type: :stream)
+      end
+      expect_raises(Socket::Addrinfo::Error) do
+        Socket::Addrinfo.resolve("name.invalid", 80, type: :stream)
+      end
+    end
   end
 {% end %}

@@ -25,6 +25,7 @@ lib LibXev
   SYS_RENAMEAT2 = 316
   SYS_STATX     = 332
   SYS_FUTEX     = 202
+  SYS_OPENAT2   = 437
 
   FUTEX_WAIT_PRIVATE =   128
   FUTEX_WAKE_PRIVATE =   129
@@ -33,6 +34,7 @@ lib LibXev
   AT_FDCWD            =       -100
   AT_SYMLINK_NOFOLLOW =      0x100
   AT_REMOVEDIR        =      0x200
+  AT_SYMLINK_FOLLOW   =      0x400
   AT_EMPTY_PATH       =     0x1000
   STATX_BASIC_STATS   = 0x07ff_u32
   STATX_BTIME         = 0x0800_u32
@@ -168,7 +170,14 @@ lib LibXev
     mode : UInt32
   end
 
-  # `Splice` and `Sendfile`: the output side and the byte count.
+  # `open` with resolve flags: the argument of openat2(2).
+  struct OpenHow
+    flags : UInt64
+    mode : UInt64
+    resolve : UInt64
+  end
+
+  # `Splice`, `Tee` and `Sendfile`: the output side and the byte count.
   struct SpliceData
     fd_out : Int32
     len : UInt32
@@ -222,6 +231,15 @@ lib LibXev
   fun inotify_add_watch(fd : LibC::Int, path : LibC::Char*, mask : UInt32) : LibC::Int
   fun inotify_rm_watch(fd : LibC::Int, wd : LibC::Int) : LibC::Int
   fun splice(fd_in : LibC::Int, off_in : Int64*, fd_out : LibC::Int, off_out : Int64*, len : LibC::SizeT, flags : LibC::UInt) : LibC::SSizeT
+  fun tee(fd_in : LibC::Int, fd_out : LibC::Int, len : LibC::SizeT, flags : LibC::UInt) : LibC::SSizeT
+  fun linkat(olddirfd : LibC::Int, oldpath : LibC::Char*, newdirfd : LibC::Int, newpath : LibC::Char*, flags : LibC::Int) : LibC::Int
+  fun symlinkat(target : LibC::Char*, newdirfd : LibC::Int, linkpath : LibC::Char*) : LibC::Int
+  fun posix_fadvise(fd : LibC::Int, offset : LibC::OffT, len : LibC::OffT, advice : LibC::Int) : LibC::Int
+  fun sync_file_range(fd : LibC::Int, offset : LibC::OffT, nbytes : LibC::OffT, flags : LibC::UInt) : LibC::Int
+  fun getxattr(path : LibC::Char*, name : LibC::Char*, value : Void*, size : LibC::SizeT) : LibC::SSizeT
+  fun fgetxattr(fd : LibC::Int, name : LibC::Char*, value : Void*, size : LibC::SizeT) : LibC::SSizeT
+  fun setxattr(path : LibC::Char*, name : LibC::Char*, value : Void*, size : LibC::SizeT, flags : LibC::Int) : LibC::Int
+  fun fsetxattr(fd : LibC::Int, name : LibC::Char*, value : Void*, size : LibC::SizeT, flags : LibC::Int) : LibC::Int
   fun sendfile(out_fd : LibC::Int, in_fd : LibC::Int, offset : Int64*, count : LibC::SizeT) : LibC::SSizeT
   fun uname(buf : Utsname*) : LibC::Int
   fun if_nametoindex(ifname : LibC::Char*) : LibC::UInt

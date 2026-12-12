@@ -199,6 +199,28 @@ module Xev
     # Allocates *length* bytes of file *fd*; see `Loop#fallocate`.
     await_op fallocate
 
+    # Creates hard link *to* for *from*; see `Loop#link`.
+    await_op link
+
+    # Creates symbolic link *path* to *target*; see `Loop#symlink`.
+    await_op symlink
+
+    # Declares how a range of file *fd* will be used; see `Loop#fadvise`.
+    await_op fadvise
+
+    # Writes back a range of file *fd*; see `Loop#sync_file_range`.
+    await_op sync_file_range
+
+    # Copies bytes between pipes without consuming them; see `Loop#tee`.
+    await_op tee
+
+    # Reads an extended attribute; the result's value is its size. See
+    # `Loop#getxattr`.
+    await_op getxattr
+
+    # Sets an extended attribute; see `Loop#setxattr`.
+    await_op setxattr
+
     # Creates a socket; the result's value is the new fd. See `Loop#socket`.
     await_op socket
 

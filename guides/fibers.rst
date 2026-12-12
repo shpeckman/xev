@@ -115,6 +115,17 @@ and anything else that takes an ``IO`` work on xev. ``Xev::Listener`` is a
    client = HTTP::Client.new(stream)
    client.get("/").body # => "hello"
 
+To use several cores, ``Xev::RunnerPool.new(n)`` starts *n* runners (one per
+CPU by default) and ``#pick`` hands them out in turn.
+``Listener.tcp(pool, host, port)`` opens one ``SO_REUSEPORT`` listener per
+runner on the same port, so the kernel spreads connections over them:
+
+.. code-block:: crystal
+
+   pool = Xev::RunnerPool.new(4)
+   Xev::Listener.tcp(pool, "0.0.0.0", 8080).each { |l| server.bind(l) }
+   server.listen
+
 ``Stream.connect`` takes a host and port or a ``Socket::Address``,
 ``Stream.unix`` a socket path and ``Stream.open`` a file path and
 ``File.open`` mode; ``Stream.new`` wraps any fd. ``read_timeout`` and

@@ -74,6 +74,37 @@
     end
   end
 
+  module Crystal::System::Addrinfo
+    # Same as the standard library's, except that the lookup runs on the
+    # event loop's thread pool: the calling fiber waits there while the
+    # other fibers of its execution context keep running.
+    def self.getaddrinfo(domain, service, family, type, protocol, timeout, flags = 0) : Handle
+      hints = LibC::Addrinfo.new
+      hints.ai_family = (family || ::Socket::Family::UNSPEC).to_i32
+      hints.ai_socktype = type
+      hints.ai_protocol = protocol
+
+      if service.is_a?(Int)
+        flags |= LibC::AI_NUMERICSERV
+        # glibc mishandles out-of-range numeric services.
+        unless 0 <= service <= UInt16::MAX
+          raise ::Socket::Addrinfo::Error.from_os_error(nil, Errno.new(LibC::EAI_SERVICE), domain: domain, type: type, protocol: protocol, service: service)
+        end
+      end
+      hints.ai_flags = flags
+
+      ptr = Pointer(LibC::Addrinfo).null
+      ret, errno = Xev::EventLoop.getaddrinfo(domain, service.to_s, pointerof(hints), pointerof(ptr))
+      unless ret.zero?
+        if ret == LibC::EAI_SYSTEM
+          raise ::Socket::Addrinfo::Error.from_os_error nil, errno, domain: domain
+        end
+        raise ::Socket::Addrinfo::Error.from_os_error(nil, Errno.new(ret), domain: domain, type: type, protocol: protocol, service: service)
+      end
+      ptr
+    end
+  end
+
   # On Linux the standard library still compiles the epoll event loop. Its
   # timer events would call `add_timer` on any event loop; cast so they only
   # type against `Polling`, which never runs here.
@@ -358,6 +389,36 @@
         IO::FileDescriptor.set_blocking(r, false) unless read_blocking
         IO::FileDescriptor.set_blocking(w, false) unless write_blocking
         {IO::FileDescriptor.new(handle: r), IO::FileDescriptor.new(handle: w)}
+      end
+
+      # :nodoc:
+      # Runs `getaddrinfo` on the thread pool of the current event loop and
+      # returns its result with `errno`. Threads without an execution
+      # context call it in place.
+      def self.getaddrinfo(domain : String, service : String, hints : LibC::Addrinfo*, result : LibC::Addrinfo**) : {Int32, Errno}
+        if (el = Crystal::EventLoop.current?).is_a?(EventLoop)
+          el.getaddrinfo(domain, service, hints, result)
+        else
+          ret = ::Fiber.syscall { LibC.getaddrinfo(domain, service, hints, result) }
+          {ret, Errno.value}
+        end
+      end
+
+      # :nodoc:
+      def getaddrinfo(domain : String, service : String, hints : LibC::Addrinfo*, result : LibC::Addrinfo**) : {Int32, Errno}
+        ret = 0
+        errno = Errno::NONE
+        task = -> : Int32 do
+          ret = LibC.getaddrinfo(domain, service, hints, result)
+          errno = Errno.value
+          0
+        end
+        req = request
+        req.kind = Request::Kind::Call
+        req.call = ->(l : Loop) { l.work(req.completion, task, &req.callback); nil }
+        submit(req)
+        req.call = nil
+        {ret, errno}
       end
 
       def open(path : String, flags : Int32, permissions : ::File::Permissions, blocking : Bool?) : {Crystal::System::FileDescriptor::Handle, Bool} | Errno

@@ -541,6 +541,31 @@ describe "registered files and buffers" do
       LibC.close(writer.fd)
       loop.close
     end
+
+    it "turns busy polling on and off" do
+      loop = Xev::Loop.new(kind)
+      supported = loop.busy_poll(50.microseconds, prefer: true)
+      supported.should be_false unless kind.io_uring?
+      loop.busy_poll(nil).should eq supported
+      loop.timer(Xev::Completion.new, 1.millisecond) { nil }
+      loop.run
+      loop.close
+    end
+
+    it "keeps running when another thread drives the loop" do
+      loop = Xev::Loop.new(kind)
+      fired = 0
+      loop.timer(Xev::Completion.new, 1.millisecond) { fired += 1; nil }
+      loop.run
+      Thread.new do
+        loop.timer(Xev::Completion.new, 1.millisecond) { fired += 1; nil }
+        loop.run
+      end.join
+      loop.timer(Xev::Completion.new, 1.millisecond) { fired += 1; nil }
+      loop.run
+      fired.should eq 3
+      loop.close
+    end
   end
 end
 

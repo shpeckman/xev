@@ -35,6 +35,13 @@ module Xev
     Listen
     FutexWait
     FutexWake
+    Link
+    Symlink
+    Fadvise
+    SyncFileRange
+    Tee
+    Getxattr
+    Setxattr
     Prepare
     Check
     Idle
@@ -60,7 +67,7 @@ module Xev
     # :nodoc:
     # True for path operations, which name a file instead of using `@fd`.
     def fs? : Bool
-      open? || stat? || rename? || unlink? || mkdir?
+      open? || stat? || rename? || unlink? || mkdir? || link? || symlink? || getxattr? || setxattr?
     end
   end
 
@@ -100,6 +107,54 @@ module Xev
     Read
     Write
     Both
+  end
+
+  # Access pattern hint for `Loop#fadvise`, as in posix_fadvise(2).
+  enum Advice : Int32
+    Normal
+    Random
+    Sequential
+    WillNeed
+    DontNeed
+    NoReuse
+  end
+
+  # Steps of `Loop#sync_file_range`, as in sync_file_range(2).
+  @[Flags]
+  enum SyncRange : Int32
+    # Waits for earlier writeback of the range to finish first.
+    WaitBefore = 1
+    # Starts writeback of the dirty pages in the range.
+    Write = 2
+    # Waits for the writeback of the range to finish.
+    WaitAfter = 4
+  end
+
+  # Path resolution limits for `Loop#open`, as in openat2(2).
+  @[Flags]
+  enum Resolve : UInt64
+    # Fails on a mount point crossing.
+    NoXdev = 0x01
+    # Fails on magic links such as `/proc/self/fd/*`.
+    NoMagiclinks = 0x02
+    # Fails on any symbolic link.
+    NoSymlinks = 0x04
+    # Fails when the path leaves the starting directory.
+    Beneath = 0x08
+    # Resolves the path as if the starting directory were the root.
+    InRoot = 0x10
+    # Fails with `EAGAIN` unless the path resolves from cached entries.
+    Cached = 0x20
+  end
+
+  # Whether `Loop#setxattr` creates or replaces the attribute.
+  enum XattrMode : Int32
+    # Creates or replaces.
+    Any
+    # Fails with `EEXIST` when the attribute exists.
+    Create
+    # Fails with `ENODATA` when the attribute is missing.
+    Replace
   end
 
   # Readiness events for `Loop#poll`, as in poll(2).
@@ -658,7 +713,11 @@ module Xev
               LibXev.sendfile(sp.fd_out, fd, off < 0 ? Pointer(Int64).null : pointerof(off), sp.len).to_i64
             when .open?
               f = @data.fs
-              LibC.syscall(LibXev::SYS_OPENAT, fd, f.path, @flags, f.mode).to_i64
+              if @buffer.empty?
+                LibC.syscall(LibXev::SYS_OPENAT, fd, f.path, @flags, f.mode).to_i64
+              else
+                LibC.syscall(LibXev::SYS_OPENAT2, fd, f.path, @buffer.to_unsafe, @buffer.size).to_i64
+              end
             when .stat?
               f = @data.fs
               LibC.syscall(LibXev::SYS_STATX, fd, f.path, @flags, f.mode, @buffer.to_unsafe).to_i64
@@ -690,6 +749,33 @@ module Xev
                 @timeout > 0 ? pointerof(ts) : Pointer(LibC::Timespec).null).to_i64
             when .futex_wake?
               LibC.syscall(LibXev::SYS_FUTEX, futex, LibXev::FUTEX_WAKE_PRIVATE, @offset.to_i32!).to_i64
+            when .link?
+              f = @data.fs
+              LibXev.linkat(fd, f.path, f.dirfd2, f.path2, @flags).to_i64
+            when .symlink?
+              f = @data.fs
+              LibXev.symlinkat(f.path, fd, f.path2).to_i64
+            when .fadvise?
+              # Returns the error number instead of setting errno.
+              return -LibXev.posix_fadvise(fd, @offset, @data.len, @flags)
+            when .sync_file_range?
+              LibXev.sync_file_range(fd, @offset, @data.len, @flags.to_u32!).to_i64
+            when .tee?
+              LibXev.tee(fd, @data.splice.fd_out, @data.splice.len, @flags.to_u32! | LibXev::SPLICE_F_NONBLOCK).to_i64
+            when .getxattr?
+              f = @data.fs
+              if f.path2.null?
+                LibXev.fgetxattr(fd, f.path, @buffer, @buffer.size).to_i64
+              else
+                LibXev.getxattr(f.path2, f.path, @buffer, @buffer.size).to_i64
+              end
+            when .setxattr?
+              f = @data.fs
+              if f.path2.null?
+                LibXev.fsetxattr(fd, f.path, @buffer, @buffer.size, @flags).to_i64
+              else
+                LibXev.setxattr(f.path2, f.path, @buffer, @buffer.size, @flags).to_i64
+              end
             else 0_i64
             end
       ret < 0 ? -Errno.value.value : ret.clamp(0_i64, Int32::MAX.to_i64).to_i32

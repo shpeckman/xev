@@ -58,6 +58,19 @@ module Xev
     # Allocates *length* bytes of the file from *offset*.
     fd_op fallocate
 
+    # Declares how *length* bytes from *offset* will be used; see
+    # `Loop#fadvise`.
+    fd_op fadvise
+
+    # Writes back *length* bytes from *offset*; see `Loop#sync_file_range`.
+    fd_op sync_file_range
+
+    # Reads extended attribute *name* into *buffer*; see `Loop#getxattr`.
+    fd_op getxattr
+
+    # Sets extended attribute *name* to *value*; see `Loop#setxattr`.
+    fd_op setxattr
+
     # Waits until the descriptor reports *events*; `Result#value` holds the
     # `PollEvents` that fired. A regular file is always ready.
     fd_op poll

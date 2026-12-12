@@ -30,8 +30,10 @@ whether the kernel or xev manages it.
 Zero-copy send
 --------------
 
-``send(…, zerocopy: true)`` uses ``IORING_OP_SEND_ZC``; the callback runs once
-the kernel no longer reads the buffer. It pays off for large buffers.
+``send(…, zerocopy: true)`` uses ``IORING_OP_SEND_ZC``, and
+``sendmsg(…, zerocopy: true)`` ``IORING_OP_SENDMSG_ZC`` (Linux 6.1); the
+callback runs once the kernel no longer reads the buffer. It pays off for
+large buffers.
 
 Registered files and buffers
 ----------------------------
@@ -49,3 +51,18 @@ Setup flags
 ``IORING_SETUP_DEFER_TASKRUN`` or ``IORING_SETUP_SQPOLL``. Flags the kernel
 refuses are dropped; ``Loop#uring_setup`` returns the ones in use. A
 single-issuer loop must be run from one thread, which ``Xev::Runner`` does.
+
+Without ``:sq_poll`` or ``:defer_taskrun``, loops use
+``IORING_SETUP_COOP_TASKRUN`` (Linux 5.19), which spares the loop's thread an
+interrupt per completion. Each loop also registers its ring fd with the thread
+that runs it (Linux 5.18), saving a file lookup on every ``io_uring_enter``.
+
+Busy polling
+------------
+
+``Loop#busy_poll(50.microseconds)`` makes the loop poll the network devices
+of its sockets for up to that long when it waits, instead of sleeping until
+an interrupt (NAPI busy polling, Linux 6.9). It lowers receive latency at the
+cost of CPU; ``prefer: true`` also keeps device interrupts off while polling,
+and ``busy_poll(nil)`` turns it off. It returns ``false`` on epoll or older
+kernels.

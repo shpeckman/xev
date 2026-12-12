@@ -6,6 +6,38 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-12
+
+### Added
+
+- `Xev::RunnerPool` holds one `Runner` per core (or a given number);
+  `#pick` hands them out in turn, and `Listener.tcp(pool, host, port)` opens
+  one `SO_REUSEPORT` listener per runner on one port.
+- `Loop#link`, `#symlink`, `#getxattr`, `#setxattr`, `#fadvise`,
+  `#sync_file_range` and `#tee`, with their `Runner` forms; `Xev::File`
+  gains `fadvise`, `sync_file_range`, `getxattr` and `setxattr`.
+- `Loop#open` takes `resolve:` (`Xev::Resolve`) for openat2 path limits such
+  as `Beneath`.
+- `sendmsg` takes `zerocopy: true` (`IORING_OP_SENDMSG_ZC`, Linux 6.1).
+- `Loop#busy_poll` turns on NAPI busy polling on io_uring (Linux 6.9).
+
+### Changed
+
+- io_uring loops use `IORING_SETUP_COOP_TASKRUN` unless `SqPoll` or
+  `DeferTaskrun` is set, and register their ring fd with the thread that
+  runs them, skipping a file lookup on each `io_uring_enter`.
+
+- With `-Devloop=xev`, `getaddrinfo` (`Socket::Addrinfo.resolve`,
+  `TCPSocket.new`, `HTTP::Client`) runs on the loop's thread pool: the
+  other fibers of the calling context keep running during the lookup
+  instead of waiting for the scheduler to detach from the blocked thread.
+
+### Fixed
+
+- `ThreadPool` threads are long-lived workers fed by a queue instead of a
+  fiber per task. Under `-Devloop=xev`, a task started while the loop ran
+  on a finishing fiber's stack could reuse that stack and crash.
+
 ## [1.4.0] - 2026-12-12
 
 ### Added
@@ -270,7 +302,8 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
-[Unreleased]: https://github.com/shpeckman/xev/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/shpeckman/xev/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/shpeckman/xev/compare/v1.4.1...v1.5.0
 [1.4.0]: https://github.com/shpeckman/xev/compare/v1.3.5...v1.4.0
 [1.3.5]: https://github.com/shpeckman/xev/compare/v1.3.4...v1.3.5
 [1.3.4]: https://github.com/shpeckman/xev/compare/v1.3.3...v1.3.4

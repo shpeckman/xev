@@ -53,6 +53,9 @@ kernel and resumes the fibers whose operations finished.
   ``IO::Error`` ("Closed stream").
 - Timeouts (``read_timeout``, ``write_timeout``, connect and ``select``)
   are loop timers.
+- Name lookups (``getaddrinfo``, behind ``Socket::Addrinfo``,
+  ``TCPSocket.new`` and ``HTTP::Client``) run on the loop's thread pool, so
+  the other fibers of the context keep running while one waits for DNS.
 
 ``Xev::Runner`` and ``Xev::Loop`` keep working alongside it.
 
@@ -79,8 +82,6 @@ Limitations
 -----------
 
 - Linux only, like the rest of xev.
-- DNS resolution (``getaddrinfo``) blocks the calling thread, as with the
-  standard library; ``Runner#resolve`` does not.
 - On Crystal releases with kernel TLS enabled by default, the standard
   library's ``OpenSSL::BIO`` assumes its ``IO`` is a ``Socket`` when it
   starts kernel TLS. xev declines kernel TLS for other ``IO`` types (such as

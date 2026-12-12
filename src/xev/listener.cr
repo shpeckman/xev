@@ -52,6 +52,23 @@ module Xev
       raise error || ::Socket::BindError.new("No address found for #{host}:#{port}")
     end
 
+    # Opens one listener per runner of *pool*, all on *host* and *port*
+    # with `SO_REUSEPORT`; the kernel spreads incoming connections over
+    # them. With *port* `0`, they share the port the first one picks.
+    def self.tcp(pool : RunnerPool, host : String, port : Int32, backlog : Int32 = ::Socket::SOMAXCONN) : Array(self)
+      listeners = Array(self).new(pool.size)
+      begin
+        pool.each do |runner|
+          listeners << tcp(runner, host, port, backlog, reuse_port: true)
+          port = listeners.first.local_address.as(::Socket::IPAddress).port if port == 0
+        end
+      rescue ex
+        listeners.each(&.close)
+        raise ex
+      end
+      listeners
+    end
+
     # Binds a Unix socket to *path*, which must not exist yet, and listens on
     # it. `#close` removes *path*.
     def self.unix(runner : Runner, path : String, backlog : Int32 = ::Socket::SOMAXCONN) : self

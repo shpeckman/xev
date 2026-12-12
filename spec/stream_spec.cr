@@ -179,3 +179,46 @@ describe Xev::Listener do
     end
   end
 end
+
+describe Xev::RunnerPool do
+  each_backend do |kind|
+    it "hands out its runners in turn" do
+      pool = Xev::RunnerPool.new(3, kind)
+      pool.size.should eq 3
+      picked = Array.new(6) { pool.pick }
+      picked[0, 3].uniq.size.should eq 3
+      picked[3, 3].should eq picked[0, 3]
+      pool.close
+      pool.closed?.should be_true
+    end
+
+    it "serves one port from every runner" do
+      pool = Xev::RunnerPool.new(2, kind)
+      listeners = Xev::Listener.tcp(pool, "127.0.0.1", 0)
+      listeners.size.should eq 2
+      ports = listeners.map(&.local_address.as(Socket::IPAddress).port).uniq
+      ports.size.should eq 1
+      listeners.map(&.runner).should eq pool.to_a
+      listeners.each do |listener|
+        spawn do
+          while client = listener.accept?
+            echo(client)
+          end
+        end
+      end
+      address = Socket::IPAddress.new("127.0.0.1", ports.first)
+      8.times do |i|
+        stream = Xev::Stream.connect(pool.pick, address)
+        stream.puts "ping #{i}"
+        stream.gets.should eq "ping #{i}"
+        stream.close
+      end
+      listeners.each(&.close)
+      pool.close
+    end
+
+    it "rejects an empty pool" do
+      expect_raises(ArgumentError) { Xev::RunnerPool.new(0, kind) }
+    end
+  end
+end

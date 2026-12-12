@@ -197,7 +197,7 @@ module Xev
         else
           loop.complete(c, -errno.value)
         end
-      in .accept?, .read?, .pread?, .recv?, .recvmsg?, .splice?, .readv?
+      in .accept?, .read?, .pread?, .recv?, .recvmsg?, .splice?, .tee?, .readv?
         c.prepare_msg if c.op.recvmsg?
         register(loop, c, LibC::EPOLLIN | LibC::EPOLLRDHUP)
       in .write?, .pwrite?, .send?, .sendmsg?, .sendfile?, .writev?
@@ -205,7 +205,8 @@ module Xev
         register(loop, c, LibC::EPOLLOUT)
       in .poll?
         register(loop, c, c.flags.to_u32!)
-      in .open?, .stat?, .fsync?, .rename?, .unlink?, .mkdir?, .work?, .ftruncate?, .fallocate?, .futex_wait?
+      in .open?, .stat?, .fsync?, .rename?, .unlink?, .mkdir?, .work?, .ftruncate?, .fallocate?, .futex_wait?,
+         .link?, .symlink?, .fadvise?, .sync_file_range?, .getxattr?, .setxattr?
         schedule(c)
       in .prepare?, .check?, .idle?
         raise "BUG: loop hook reached the backend"

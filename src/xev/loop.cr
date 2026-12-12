@@ -209,7 +209,7 @@ module Xev
     # `Errno::ECANCELED` once one before it failed.
     #
     # An operation succeeds when it did all it was asked: reads, writes,
-    # `#readv`, `#writev`, `#splice` and `#sendfile` must move every byte
+    # `#readv`, `#writev`, `#splice`, `#tee` and `#sendfile` must move every byte
     # (`#recv` and `#send` only with `MSG_WAITALL`), a timer must fire. On
     # io_uring, consecutive operations without a timeout are linked in the
     # kernel and start without a round trip through the loop; `#cancel` and
@@ -307,7 +307,7 @@ module Xev
         c.ring ? res > 0 : c.flags & LibXev::MSG_WAITALL == 0 || res == c.buffer.size
       when .readv?, .writev?
         res == c.iovec_total
-      when .splice?, .sendfile?
+      when .splice?, .sendfile?, .tee?
         res == c.splice.len.to_i64
       else
         true
@@ -493,10 +493,13 @@ module Xev
     end
 
     # Sends *buffer* as one datagram on *fd* to *address*.
+    #
+    # *zerocopy* works as with `#send` (Linux 6.1 for this operation).
     def sendmsg(c : Completion, fd : Int32, buffer : Bytes, address : ::Socket::Address, flags : Int32 = 0, timeout : Time::Span? = nil,
-                &block : Loop, Completion, Result -> Action?) : Nil
+                zerocopy : Bool = false, &block : Loop, Completion, Result -> Action?) : Nil
       c.prepare(Op::Sendmsg, block, fd, buffer, flags: flags)
       c.store_address(address)
+      c.zerocopy = zerocopy && @backend.io_uring?
       start(c, timeout)
     end
 
@@ -512,9 +515,13 @@ module Xev
     # Sends the caller's *message*, which may hold several buffers, an
     # address and control messages such as `SCM_RIGHTS`. *message* must stay
     # valid until the callback runs.
-    def sendmsg(c : Completion, fd : Int32, message : LibC::Msghdr*, flags : Int32 = 0, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+    #
+    # *zerocopy* works as with `#send` (Linux 6.1 for this operation).
+    def sendmsg(c : Completion, fd : Int32, message : LibC::Msghdr*, flags : Int32 = 0, timeout : Time::Span? = nil,
+                zerocopy : Bool = false, &block : Loop, Completion, Result -> Action?) : Nil
       c.prepare(Op::Sendmsg, block, fd, flags: flags)
       c.message = message
+      c.zerocopy = zerocopy && @backend.io_uring?
       start(c, timeout)
     end
 
@@ -635,15 +642,31 @@ module Xev
     # *flags* and *mode*; `Result#value` returns the new descriptor, which is
     # close-on-exec.
     #
+    # With *resolve*, the lookup of *path* obeys those limits, as with
+    # openat2(2) (Linux 5.6); for example `Resolve::Beneath` keeps it inside
+    # *dir*.
+    #
     # File-system operations run as io_uring opcodes when the kernel has
     # them, else on the thread pool. *path* must stay unchanged until the
     # callback runs.
     def open(c : Completion, path : String, flags : Int32 = LibC::O_RDONLY, mode : Int32 = 0o644, dir : Int32 = LibXev::AT_FDCWD,
-             &block : Loop, Completion, Result -> Action?) : Nil
-      c.prepare(Op::Open, block, dir, flags: flags | LibC::O_CLOEXEC)
+             resolve : Resolve = Resolve::None, &block : Loop, Completion, Result -> Action?) : Nil
+      flags |= LibC::O_CLOEXEC
+      how = Bytes.empty
+      unless resolve.none?
+        open_how = Pointer(LibXev::OpenHow).malloc(1)
+        open_how.value.flags = flags.to_u64!
+        # openat2 rejects a mode the flags do not use.
+        open_how.value.mode = flags & (LibC::O_CREAT | O_TMPFILE) != 0 ? mode.to_u64! : 0_u64
+        open_how.value.resolve = resolve.value
+        how = Bytes.new(open_how.as(UInt8*), sizeof(LibXev::OpenHow))
+      end
+      c.prepare(Op::Open, block, dir, how, flags: flags)
       c.fs = fs_data(path, mode: mode.to_u32)
       add(c)
     end
+
+    private O_TMPFILE = 0o20000000
 
     # Reads the metadata of *path*, relative to directory *dir* unless
     # absolute; `Completion#stat` returns it once the callback runs. Symbolic
@@ -707,6 +730,94 @@ module Xev
                   &block : Loop, Completion, Result -> Action?) : Nil
       c.prepare(Op::Fallocate, block, fd, offset: offset, flags: mode)
       c.len = length
+      add(c)
+    end
+
+    # Creates hard link *to* for file *from*, both relative to directory
+    # *dir* unless absolute. A symbolic link *from* is linked itself unless
+    # *follow_symlinks*.
+    def link(c : Completion, from : String, to : String, dir : Int32 = LibXev::AT_FDCWD, follow_symlinks : Bool = false,
+             &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Link, block, dir, flags: follow_symlinks ? LibXev::AT_SYMLINK_FOLLOW : 0)
+      to.check_no_null_byte
+      c.fs = fs_data(from, path2: to.to_unsafe, dirfd2: dir)
+      add(c)
+    end
+
+    # Creates symbolic link *path*, relative to directory *dir* unless
+    # absolute, pointing to *target*.
+    def symlink(c : Completion, target : String, path : String, dir : Int32 = LibXev::AT_FDCWD,
+                &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Symlink, block, dir)
+      path.check_no_null_byte
+      c.fs = fs_data(target, path2: path.to_unsafe)
+      add(c)
+    end
+
+    # Tells the kernel how *length* bytes of file *fd* from *offset* will be
+    # used, so it can read ahead or drop cached pages; *length* `0` means to
+    # the end of the file.
+    def fadvise(c : Completion, fd : Int32, offset : Int64, length : Int64, advice : Advice,
+                &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Fadvise, block, fd, offset: offset, flags: advice.value)
+      c.len = length
+      add(c)
+    end
+
+    # Writes back, or waits for, *length* bytes of file *fd* from *offset*
+    # as *steps* say; *length* `0` means to the end of the file. Unlike
+    # `#fsync`, it flushes no metadata and gives no durability guarantee.
+    def sync_file_range(c : Completion, fd : Int32, offset : Int64, length : Int64, steps : SyncRange = SyncRange::Write,
+                        &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::SyncFileRange, block, fd, offset: offset, flags: steps.value)
+      c.len = length
+      add(c)
+    end
+
+    # Copies up to *length* bytes from pipe *fd_in* to pipe *fd_out* without
+    # consuming them; see tee(2). `Result#value` returns the bytes copied.
+    def tee(c : Completion, fd_in : Int32, fd_out : Int32, length : Int32, timeout : Time::Span? = nil,
+            &block : Loop, Completion, Result -> Action?) : Nil
+      raise ArgumentError.new("negative length") if length < 0
+      c.prepare(Op::Tee, block, fd_in)
+      c.splice = LibXev::SpliceData.new(fd_out: fd_out, len: length.to_u32, off_out: -1_i64)
+      start(c, timeout)
+    end
+
+    # Reads extended attribute *name* of *path* into *buffer*;
+    # `Result#value` returns its size. An empty *buffer* only asks for the
+    # size; one too small fails with `ERANGE`.
+    def getxattr(c : Completion, path : String, name : String, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Getxattr, block, buffer: buffer)
+      path.check_no_null_byte
+      c.fs = fs_data(name, path2: path.to_unsafe)
+      add(c)
+    end
+
+    # Reads extended attribute *name* of open file *fd*; see the other
+    # overload.
+    def getxattr(c : Completion, fd : Int32, name : String, buffer : Bytes, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Getxattr, block, fd, buffer)
+      c.fs = fs_data(name)
+      add(c)
+    end
+
+    # Sets extended attribute *name* of *path* to *value*, creating or
+    # replacing it as *mode* allows.
+    def setxattr(c : Completion, path : String, name : String, value : Bytes, mode : XattrMode = XattrMode::Any,
+                 &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Setxattr, block, buffer: value, flags: mode.value)
+      path.check_no_null_byte
+      c.fs = fs_data(name, path2: path.to_unsafe)
+      add(c)
+    end
+
+    # Sets extended attribute *name* of open file *fd*; see the other
+    # overload.
+    def setxattr(c : Completion, fd : Int32, name : String, value : Bytes, mode : XattrMode = XattrMode::Any,
+                 &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Setxattr, block, fd, value, flags: mode.value)
+      c.fs = fs_data(name)
       add(c)
     end
 
@@ -902,6 +1013,19 @@ module Xev
     # Drops the buffers `#register_buffers` registered.
     def unregister_buffers : Nil
       @impl.unregister_buffers
+    end
+
+    # Makes the loop busy-poll the network devices of its sockets for up to
+    # *timeout* when it waits for completions, which trades CPU time for
+    # lower receive latency; `nil` turns it off. With *prefer*, the device's
+    # interrupts stay off while the loop polls. Returns `false` on epoll or
+    # when the kernel refuses (before Linux 6.9).
+    #
+    # With `UringSetup::SingleIssuer`, call it before the first `#run` or on
+    # the loop's thread.
+    def busy_poll(timeout : Time::Span?, prefer : Bool = false) : Bool
+      check_open
+      @impl.busy_poll(timeout, prefer)
     end
 
     protected def next_buffer_group : UInt16

@@ -73,6 +73,12 @@ module Xev
     @fixed_free = [] of Int32
     @fixed_registered = false
     @fixed_buffers = [] of Bytes
+    # The ring's index in the registered ring table of `@ring_thread`, which
+    # `io_uring_enter` takes in place of `@fd` to skip the file lookup; the
+    # table is per thread. `-1` when unregistered, `-2` when the kernel
+    # refused (before 5.18).
+    @ring_index = -1
+    @ring_thread : Thread? = nil
     @buffer_rings = [] of BufferRing
 
     # Opcodes `#prep` emits; the ring is only used when the kernel has all.
@@ -90,9 +96,14 @@ module Xev
     # failing with `EAGAIN`.
     def self.open(entries : Int32, pool : ThreadPool = ThreadPool.default, setup : UringSetup = UringSetup::None) : self?
       setup |= UringSetup::SingleIssuer if setup.defer_taskrun?
+      # Cooperative task work (5.19) skips the interrupt that otherwise
+      # tells the loop's thread a completion is ready; the loop enters the
+      # kernel to collect them anyway. SQPOLL and DEFER_TASKRUN exclude it.
+      coop = !(setup.sq_poll? || setup.defer_taskrun?)
       loop do
         params = LibUring::Params.new
         params.flags = setup_bits(setup)
+        params.flags |= LibUring::IORING_SETUP_COOP_TASKRUN | LibUring::IORING_SETUP_TASKRUN_FLAG if coop
         fd = LibC.syscall(LibUring::SYS_IO_URING_SETUP, entries.to_u32, pointerof(params)).to_i32
         if fd < 0
           errno = Errno.value
@@ -106,6 +117,11 @@ module Xev
                     else
                       UringSetup::None
                     end
+            coop = !(setup.sq_poll? || setup.defer_taskrun?) if coop
+            next
+          end
+          if errno.einval? && coop
+            coop = false
             next
           end
           raise RuntimeError.from_os_error("io_uring_setup", errno)
@@ -239,7 +255,7 @@ module Xev
       return false if c.failed || c.timeout_ns > 0 || c.ring || c.zerocopy || c.multishot
       op = c.op
       return false if op.timer? || op.cancel? || op.work? || op.sendfile?
-      (opcode = optional_opcode(op)).nil? || supports?(opcode)
+      (opcode = optional_opcode(c)).nil? || supports?(opcode)
     end
 
     def tick(loop : Loop, wait : Bool) : Nil
@@ -261,8 +277,16 @@ module Xev
         end
         @to_submit = 0
       end
+      # Cooperative task work posts completions only once the thread enters
+      # the kernel; the kernel flags the ring when some wait.
+      flags |= LibUring::IORING_ENTER_GETEVENTS if Atomic::Ops.load(@sq_flags, :monotonic, volatile: true) & LibUring::IORING_SQ_TASKRUN != 0
       if submit > 0 || flags != 0
-        ret = LibC.syscall(LibUring::SYS_IO_URING_ENTER, @fd, submit, min, flags, Pointer(Void).null, 0)
+        fd = @fd
+        if (index = ring_index) >= 0
+          fd = index
+          flags |= LibUring::IORING_ENTER_REGISTERED_RING
+        end
+        ret = LibC.syscall(LibUring::SYS_IO_URING_ENTER, fd, submit, min, flags, Pointer(Void).null, 0)
         if ret < 0
           errno = Errno.value
           raise RuntimeError.from_os_error("io_uring_enter", errno) unless errno.eintr? || errno.eagain? || errno.ebusy?
@@ -274,6 +298,23 @@ module Xev
       loop.update_now if min > 0
       reap(loop)
       drain_pool(loop) if @wake_fd >= 0
+    end
+
+    # Returns the ring's registered index for the calling thread, registering
+    # it on first use; negative when the enter must use `@fd`.
+    private def ring_index : Int32
+      index = @ring_index
+      return index if index == -2 || @ring_thread.same?(Thread.current)
+      return -1 if index >= 0 # registered by another thread
+      update = LibUring::RsrcUpdate.new
+      update.offset = UInt32::MAX # any free slot
+      update.data = @fd.to_u64!
+      if register(LibUring::IORING_REGISTER_RING_FDS, pointerof(update).as(Void*), 1)
+        @ring_thread = Thread.current
+        @ring_index = update.offset.to_i32
+      else
+        @ring_index = -2
+      end
     end
 
     @[NoInline]
@@ -295,6 +336,12 @@ module Xev
       return if @closed
       @closed = true
       close_pool
+      if @ring_index >= 0 && @ring_thread.same?(Thread.current)
+        # Another thread's entry holds the ring open until that thread ends.
+        update = LibUring::RsrcUpdate.new
+        update.offset = @ring_index.to_u32
+        register(LibUring::IORING_UNREGISTER_RING_FDS, pointerof(update).as(Void*), 1)
+      end
       LibC.munmap(@sqes.as(Void*), @sqes_size)
       LibC.munmap(@cq_ring, @cq_ring_size) unless @cq_ring == @sq_ring
       LibC.munmap(@sq_ring, @sq_ring_size)
@@ -359,6 +406,16 @@ module Xev
       return if @fixed_buffers.empty?
       register(LibUring::IORING_UNREGISTER_BUFFERS, Pointer(Void).null, 0)
       @fixed_buffers.clear
+    end
+
+    def busy_poll(timeout : Time::Span?, prefer : Bool) : Bool
+      napi = LibUring::Napi.new
+      unless timeout
+        return register(LibUring::IORING_UNREGISTER_NAPI, pointerof(napi).as(Void*), 1)
+      end
+      napi.busy_poll_to = timeout.total_microseconds.clamp(1, UInt32::MAX).to_u32
+      napi.prefer_busy_poll = prefer ? 1_u8 : 0_u8
+      register(LibUring::IORING_REGISTER_NAPI, pointerof(napi).as(Void*), 1)
     end
 
     private def update_file(slot : Int32, fd : Int32) : Bool
@@ -523,7 +580,8 @@ module Xev
         s.op_flags = (c.flags | LibXev::MSG_NOSIGNAL).to_u32!
       when .recvmsg?, .sendmsg?
         c.prepare_msg
-        s.opcode = op.recvmsg? ? LibUring::OP_RECVMSG : LibUring::OP_SENDMSG
+        c.zerocopy = false if c.zerocopy && !supports?(LibUring::OP_SENDMSG_ZC)
+        s.opcode = op.recvmsg? ? LibUring::OP_RECVMSG : (c.zerocopy ? LibUring::OP_SENDMSG_ZC : LibUring::OP_SENDMSG)
         s.addr = c.msg_ptr.address
         s.op_flags = (op.sendmsg? ? c.flags | LibXev::MSG_NOSIGNAL : c.flags).to_u32!
       when .shutdown?
@@ -556,8 +614,8 @@ module Xev
     private def prep_rare(c : Completion) : Nil
       op = c.op
       return preset(c) if c.failed
-      if op.work? || (opcode = optional_opcode(op)) && !supports?(opcode)
-        return schedule(c) if op.work? || op.fs? || op.ftruncate? || op.fallocate? || op.futex_wait?
+      if op.work? || (opcode = optional_opcode(c)) && !supports?(opcode)
+        return schedule(c) if op.work? || op.fs? || op.ftruncate? || op.fallocate? || op.futex_wait? || op.fadvise? || op.sync_file_range?
         # Quick system calls: run them here and post the result.
         c.failed = true
         c.task_result = c.perform
@@ -620,10 +678,16 @@ module Xev
         s.op_flags = PollEvents::Out.value.to_u32
       when .open?
         fs = c.fs
-        s.opcode = LibUring::OP_OPENAT
         s.addr = fs.path.address
-        s.len = fs.mode
-        s.op_flags = c.flags.to_u32!
+        if buffer.empty?
+          s.opcode = LibUring::OP_OPENAT
+          s.len = fs.mode
+          s.op_flags = c.flags.to_u32!
+        else
+          s.opcode = LibUring::OP_OPENAT2
+          s.off = buffer.to_unsafe.address
+          s.len = buffer.size.to_u32
+        end
       when .stat?
         fs = c.fs
         s.opcode = LibUring::OP_STATX
@@ -651,6 +715,54 @@ module Xev
         s.opcode = LibUring::OP_MKDIRAT
         s.addr = fs.path.address
         s.len = fs.mode
+      when .link?
+        fs = c.fs
+        s.opcode = LibUring::OP_LINKAT
+        s.addr = fs.path.address
+        s.len = fs.dirfd2.to_u32!
+        s.off = fs.path2.address
+        s.op_flags = c.flags.to_u32!
+      when .symlink?
+        fs = c.fs
+        s.opcode = LibUring::OP_SYMLINKAT
+        s.addr = fs.path.address
+        s.off = fs.path2.address
+      when .fadvise?
+        s.opcode = LibUring::OP_FADVISE
+        s.off = c.offset.to_u64!
+        # Kernels before 6.7 read a 32-bit length from `len`; later ones
+        # read `addr` first.
+        length = c.len
+        if length <= UInt32::MAX
+          s.len = length.to_u32!
+        else
+          s.addr = length.to_u64!
+        end
+        s.op_flags = c.flags.to_u32!
+      when .sync_file_range?
+        s.opcode = LibUring::OP_SYNC_FILE_RANGE
+        s.off = c.offset.to_u64!
+        s.len = c.len.clamp(0, UInt32::MAX).to_u32!
+        s.op_flags = c.flags.to_u32!
+      when .tee?
+        sp = c.splice
+        s.opcode = LibUring::OP_TEE
+        s.splice_fd_in = c.fd
+        s.fd = sp.fd_out
+        s.len = sp.len
+      when .getxattr?, .setxattr?
+        fs = c.fs
+        by_path = !fs.path2.null?
+        s.opcode = if op.getxattr?
+                     by_path ? LibUring::OP_GETXATTR : LibUring::OP_FGETXATTR
+                   else
+                     by_path ? LibUring::OP_SETXATTR : LibUring::OP_FSETXATTR
+                   end
+        s.addr = fs.path.address
+        s.off = buffer.to_unsafe.address
+        s.len = buffer.size.to_u32
+        s.op_flags = c.flags.to_u32!
+        s.addr3 = fs.path2.address if by_path
       else
         raise "BUG: #{op} reached the io_uring backend"
       end
@@ -674,9 +786,9 @@ module Xev
     end
 
     # Returns the opcode of operations older kernels lack, or `nil`.
-    private def optional_opcode(op : Op) : UInt8?
-      case op
-      when .open?       then LibUring::OP_OPENAT
+    private def optional_opcode(c : Completion) : UInt8?
+      case c.op
+      when .open?       then c.buffer.empty? ? LibUring::OP_OPENAT : LibUring::OP_OPENAT2
       when .stat?       then LibUring::OP_STATX
       when .rename?     then LibUring::OP_RENAMEAT
       when .unlink?     then LibUring::OP_UNLINKAT
@@ -688,6 +800,10 @@ module Xev
       when .listen?     then LibUring::OP_LISTEN
       when .futex_wait? then LibUring::OP_FUTEX_WAIT
       when .futex_wake? then LibUring::OP_FUTEX_WAKE
+      when .link?       then LibUring::OP_LINKAT
+      when .symlink?    then LibUring::OP_SYMLINKAT
+      when .getxattr?   then c.fs.path2.null? ? LibUring::OP_FGETXATTR : LibUring::OP_GETXATTR
+      when .setxattr?   then c.fs.path2.null? ? LibUring::OP_FSETXATTR : LibUring::OP_SETXATTR
       end
     end
 
