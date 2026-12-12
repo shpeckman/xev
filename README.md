@@ -48,6 +48,12 @@ Crystal's standard library has event loops of its own, io_uring included
 - **Happy Eyeballs.** `Stream.connect(runner, host, port)` races IPv6 and
   IPv4 addresses (RFC 8305), so a broken address family costs 250 ms
   instead of a connect timeout. `TCPSocket.new` tries addresses one by one.
+- **Zero-copy proxying.** `Stream#splice_to(other)` and
+  `Stream.proxy(a, b)` move bytes between sockets with splice(2), never
+  through user space.
+- **Accept loops with graceful shutdown.** `Listener#serve(drain: 5.seconds)
+  { |stream| … }` handles each connection in its own fiber and, once the
+  listener closes, lets open connections finish before canceling them.
 - **Passing sockets.** `Stream#send_fd` and `#receive_fd` hand file
   descriptors to another process over a Unix socket, and
   `Listener.activated` takes the sockets of systemd socket activation.

@@ -29,3 +29,35 @@ jobs:
         run: for f in examples/*.cr bench/*.cr; do crystal build --no-codegen "$f" || exit 1; done
       - name: Docs
         run: crystal docs
+
+  kernels:
+    # io_uring support and opcode fallbacks differ by kernel: run the specs
+    # on older mainline kernels in a virtme-ng VM sharing the runner's root.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: [v5.4, v5.11, v5.15, v6.1, v6.6]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: latest
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install virtme-ng
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 busybox-static virtiofsd
+          pipx install virtme-ng
+      - name: Build the specs
+        run: |
+          crystal build spec/*_spec.cr -o specs
+          crystal build -Devloop=xev spec/*_spec.cr -o specs-evloop
+      - name: Specs on ${{ matrix.kernel }}
+        run: |
+          vng -r ${{ matrix.kernel }} --user root --memory 2G -- \
+            'uname -r && ./specs --order random && XEV_BACKEND=epoll ./specs-evloop --order random && ./specs-evloop --order random'

@@ -1,3 +1,5 @@
+require "wait_group"
+
 module Xev
   # A listening socket whose `#accept` runs on a `Runner` and returns
   # `Stream`s. It is a `Socket::Server`, so `HTTP::Server#bind` and
@@ -122,6 +124,55 @@ module Xev
 
     def closed? : Bool
       @group.closed?
+    end
+
+    # Accepts connections and runs *handler* with each in a fiber of its
+    # own until the listener is closed; returns once the handlers finished.
+    # Each stream is closed when its handler returns.
+    #
+    # After the listener closed, the handlers still running get *drain* to
+    # finish, after which their runner operations are canceled (see
+    # `Runner::Scope#cancel`); without *drain* they get unlimited time.
+    # An exception in a handler is printed to `STDERR` and ends only that
+    # connection; an `#accept?` error cancels all handlers and is raised.
+    #
+    # ```
+    # Process.on_terminate { listener.close }
+    # listener.serve(drain: 5.seconds) do |stream|
+    #   stream.puts stream.gets
+    # end
+    # ```
+    def serve(drain : Time::Span? = nil, &handler : Stream ->) : Nil
+      open = WaitGroup.new
+      @runner.scope do |scope|
+        while stream = accept?
+          open.add
+          handle(scope, stream, open, handler)
+        end
+        if drain
+          finished = Channel(Nil).new(1)
+          spawn { open.wait; finished.send(nil) }
+          select
+          when finished.receive
+          when timeout(drain)
+            scope.cancel
+          end
+        end
+      end
+    end
+
+    # Runs *handler* with *stream* in a fiber of *scope*. A method of its
+    # own: a block inside the `while` of `#serve` would share `stream` with
+    # the loop, which reassigns it.
+    private def handle(scope : Runner::Scope, stream : Stream, open : WaitGroup, handler : Stream ->) : Nil
+      scope.async do
+        handler.call(stream)
+      rescue ex
+        ex.inspect_with_backtrace(STDERR) unless scope.canceled?
+      ensure
+        stream.close
+        open.done
+      end
     end
 
     # Accepts the next connection, or returns `nil` once the listener is

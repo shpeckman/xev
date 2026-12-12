@@ -43,6 +43,7 @@ lib LibXev
   STATX_BASIC_STATS   = 0x07ff_u32
   STATX_BTIME         = 0x0800_u32
 
+  SPLICE_F_MOVE     = 1_u32
   SPLICE_F_NONBLOCK = 2_u32
 
   IN_NONBLOCK =    0o4000

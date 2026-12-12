@@ -180,6 +180,29 @@ through the runner. A TCP ping-pong reaches about 95k round trips/s,
 against 129k with the standard library's sockets; for throughput, use the
 xev event loop (see `the event loop guide <event_loop.rst>`_).
 
+Serving and proxying
+--------------------
+
+``Listener#serve`` accepts connections and runs a handler with each in a
+fiber of its own, closing the stream when the handler returns. It returns
+once the listener is closed and the handlers finished; with ``drain:``, the
+handlers still running after that time have their operations canceled. An
+exception in a handler is printed and ends only that connection.
+
+``Stream#splice_to(other)`` moves the bytes of a stream into another with
+splice(2) until end of file and half-closes the target when it is a socket;
+both must be sockets or nonblocking pipes. ``Stream.proxy(a, b)`` runs both
+directions in a scope and returns the bytes moved each way:
+
+.. code-block:: crystal
+
+   Process.on_terminate { listener.close }
+   listener.serve(drain: 10.seconds) do |client|
+     upstream = Xev::Stream.connect(runner, "backend.local", 8080)
+     Xev::Stream.proxy(client, upstream)
+     upstream.close
+   end
+
 Passing descriptors
 -------------------
 

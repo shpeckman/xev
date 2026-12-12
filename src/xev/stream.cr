@@ -316,6 +316,101 @@ module Xev
       sent
     end
 
+    # Moves the bytes read from this stream to *other* until this stream
+    # reaches end of file, then shuts down the writing side of *other* when
+    # it is a socket (`#close_write`); returns the number of bytes moved.
+    # The bytes pass through a kernel pipe and are not copied to user space.
+    #
+    # Both streams must be sockets or nonblocking pipes, else
+    # `ArgumentError` is raised. Waits use the `#read_timeout` of this
+    # stream and the `#write_timeout` of *other*; failures raise `IO::Error`.
+    def splice_to(other : Stream) : Int64
+      check_open
+      other.check_open
+      raise ArgumentError.new("splice_to needs sockets or nonblocking pipes") unless spliceable? && other.spliceable?
+      moved = 0_i64
+      unless @in_buffer_rem.empty?
+        other.write(@in_buffer_rem)
+        moved += @in_buffer_rem.size
+        @in_buffer_rem = Bytes.empty
+      end
+      other.flush
+      pipe = uninitialized StaticArray(LibC::Int, 2)
+      raise IO::Error.from_errno("Could not create pipe") if LibC.pipe2(pipe, LibC::O_CLOEXEC | LibC::O_NONBLOCK) != 0
+      begin
+        while (count = splice(@fd, pipe[1], SPLICE_CHUNK, PollEvents::In, @read_timeout, "Read timed out")) > 0
+          while count > 0
+            sent = other.splice(pipe[0], other.fd, count, PollEvents::Out, other.write_timeout, "Write timed out")
+            count -= sent
+            moved += sent
+          end
+        end
+      ensure
+        LibC.close(pipe[0])
+        LibC.close(pipe[1])
+      end
+      other.close_write if other.socket?
+      moved
+    end
+
+    # Moves the bytes of *a* to *b* and those of *b* to *a* at the same time,
+    # each direction like `#splice_to`, until both reached end of file;
+    # returns the bytes moved from *a* to *b* and from *b* to *a*.
+    #
+    # When one direction fails, the other is canceled and the error raised.
+    # The streams stay open.
+    #
+    # ```
+    # client = listener.accept
+    # upstream = Xev::Stream.connect(runner, "backend.local", 80)
+    # Xev::Stream.proxy(client, upstream)
+    # ```
+    def self.proxy(a : Stream, b : Stream) : {Int64, Int64}
+      a.runner.scope do |scope|
+        there = scope.async { a.splice_to(b) }
+        back = scope.async { b.splice_to(a) }
+        {there.await, back.await}
+      end
+    end
+
+    # The most one splice moves: the default capacity of a pipe.
+    private SPLICE_CHUNK = 65536
+
+    protected def spliceable? : Bool
+      !direct_kind.none?
+    end
+
+    protected def socket? : Bool
+      direct_kind.socket?
+    end
+
+    private def direct_kind : Direct
+      kind = @direct
+      kind.unknown? ? (@direct = classify) : kind
+    end
+
+    # Splices up to *length* bytes from *fd_in* to *fd_out*, one of which is
+    # this stream's fd, waiting for *events* on it while the call would
+    # block. Returns the bytes moved, `0` at end of file.
+    protected def splice(fd_in : Int32, fd_out : Int32, length : Int32, events : PollEvents,
+                         timeout : Time::Span?, timeout_message : String) : Int32
+      loop do
+        check_open
+        ret = guard_direct do
+          LibXev.splice(fd_in, Pointer(Int64).null, fd_out, Pointer(Int64).null, length,
+            LibXev::SPLICE_F_MOVE | LibXev::SPLICE_F_NONBLOCK)
+        end
+        raise IO::Error.new("Closed stream", target: self) unless ret
+        return ret.to_i32 if ret >= 0
+        errno = Errno.value
+        next if errno.eintr?
+        raise IO::Error.from_os_error("splice", errno, target: self) unless errno.eagain?
+        args = {@fd, events, timeout}
+        result = @runner.await(@group, pointerof(args)) { |l, c, cb, a| l.poll(c, *a.value, &cb) }
+        fail(result, "poll", timeout_message) unless result.ok?
+      end
+    end
+
     # Sends file descriptor *fd* to the peer of this Unix stream socket,
     # along with one byte of data; the peer takes it with `#receive_fd`.
     # The descriptor stays open here as well: close it when this process no
@@ -387,8 +482,7 @@ module Xev
     # Yields how to try the system call directly, unless the stream must
     # always use the runner or is closing. Returns the block's value.
     private def direct(& : Direct -> Int32?) : Int32?
-      kind = @direct
-      kind = @direct = classify if kind.unknown?
+      kind = direct_kind
       return if kind.none?
       guard_direct { yield kind }
     end

@@ -209,6 +209,66 @@ describe Xev::Stream do
       runner.close
     end
 
+    it "splices a stream into another" do
+      runner = Xev::Runner.new(kind)
+      left, right = UNIXSocket.pair
+      reader, writer = IO.pipe(read_blocking: false, write_blocking: false)
+      source = Xev::Stream.new(runner, right.fd, close_fd: false)
+      sink = Xev::Stream.new(runner, writer.fd, close_fd: false)
+      payload = Random.new(7).random_bytes(300_000)
+      spawn do
+        left.write(payload)
+        left.close_write
+      end
+      received = Channel(Bytes).new(1)
+      spawn { received.send(reader.getb_to_end) }
+      source.splice_to(sink).should eq payload.size
+      writer.close
+      received.receive.should eq payload
+      expect_raises(ArgumentError) { source.splice_to(Xev::Stream.open(runner, __FILE__)) }
+      reader.close
+      left.close
+      right.close
+      runner.close
+    end
+
+    it "proxies two connections both ways" do
+      runner = Xev::Runner.new(kind)
+      upstream = echo_listener(runner)
+      front = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+      counts = Channel({Int64, Int64}).new(1)
+      spawn do
+        client = front.accept
+        server = Xev::Stream.connect(runner, "127.0.0.1", port(upstream))
+        counts.send(Xev::Stream.proxy(client, server))
+        client.close
+        server.close
+      end
+      stream = Xev::Stream.connect(runner, "127.0.0.1", port(front))
+      stream.puts "through"
+      stream.gets.should eq "through"
+      stream.close_write
+      stream.gets.should be_nil
+      counts.receive.should eq({8_i64, 8_i64})
+      stream.close
+      front.close
+      upstream.close
+      runner.close
+    end
+
+    it "cancels the other direction of a proxy that fails" do
+      runner = Xev::Runner.new(kind)
+      a_left, a_right = UNIXSocket.pair
+      b_left, b_right = UNIXSocket.pair
+      a = Xev::Stream.new(runner, a_right.fd, close_fd: false, read_timeout: 50.milliseconds)
+      b = Xev::Stream.new(runner, b_right.fd, close_fd: false)
+      started = Time.instant
+      expect_raises(IO::TimeoutError) { Xev::Stream.proxy(a, b) }
+      (Time.instant - started).should be < 2.seconds
+      {a_left, a_right, b_left, b_right}.each(&.close)
+      runner.close
+    end
+
     it "talks over a Unix socket" do
       runner = Xev::Runner.new(kind)
       path = File.tempname("xev", ".sock")
@@ -269,6 +329,74 @@ describe Xev::Listener do
       Xev::Listener.activated(runner).should be_empty
       ENV["LISTEN_FDS"]?.should be_nil
       listener.close
+      runner.close
+    end
+
+    it "serves every connection until closed" do
+      runner = Xev::Runner.new(kind)
+      listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+      done = Channel(Nil).new(1)
+      spawn do
+        listener.serve { |stream| stream.puts stream.gets.to_s.upcase }
+        done.send(nil)
+      end
+      3.times do |i|
+        stream = Xev::Stream.connect(runner, "127.0.0.1", port(listener))
+        stream.puts "client #{i}"
+        stream.gets.should eq "CLIENT #{i}"
+        stream.gets.should be_nil
+        stream.close
+      end
+      listener.close
+      done.receive
+      runner.close
+    end
+
+    it "lets open connections finish after the listener closes" do
+      runner = Xev::Runner.new(kind)
+      listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+      done = Channel(Nil).new(1)
+      spawn do
+        listener.serve { |stream| stream.puts stream.gets }
+        done.send(nil)
+      end
+      stream = Xev::Stream.connect(runner, "127.0.0.1", port(listener))
+      sleep 20.milliseconds
+      listener.close
+      select
+      when done.receive then fail "serve returned before its connection finished"
+      when timeout(50.milliseconds)
+      end
+      stream.puts "late"
+      stream.gets.should eq "late"
+      done.receive
+      stream.close
+      runner.close
+    end
+
+    it "cancels connections still open after the drain time" do
+      runner = Xev::Runner.new(kind)
+      listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+      outcome = Channel(Exception?).new(1)
+      done = Channel(Nil).new(1)
+      spawn do
+        listener.serve(drain: 50.milliseconds) do |stream|
+          stream.gets
+          outcome.send(nil)
+        rescue ex
+          outcome.send(ex)
+          raise ex
+        end
+        done.send(nil)
+      end
+      stream = Xev::Stream.connect(runner, "127.0.0.1", port(listener))
+      sleep 20.milliseconds
+      started = Time.instant
+      listener.close
+      done.receive
+      (Time.instant - started).should be < 1.second
+      outcome.receive.should be_a(IO::Error)
+      stream.close
       runner.close
     end
 

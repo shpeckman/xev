@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-12
+
+### Added
+
+- `Stream#splice_to` moves a stream's bytes into another with splice(2),
+  without copying them to user space, until end of file, then half-closes
+  the target socket. `Stream.proxy(a, b)` runs both directions at once and
+  cancels one when the other fails.
+- `Listener#serve(drain:) { |stream| }` runs a handler fiber per
+  connection until the listener is closed, then gives open connections
+  *drain* to finish before canceling their operations.
+
 ## [1.8.0] - 2026-12-12
 
 ### Added
@@ -382,7 +394,8 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
-[Unreleased]: https://github.com/shpeckman/xev/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/shpeckman/xev/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/shpeckman/xev/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/shpeckman/xev/compare/v1.7.2...v1.8.0
 [1.7.2]: https://github.com/shpeckman/xev/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/shpeckman/xev/compare/v1.7.0...v1.7.1
