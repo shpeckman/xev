@@ -12,7 +12,6 @@ module Xev
   class TCP
     include Ops
     include SocketOptions
-    include TCPOptions
 
     getter fd : Int32
 
@@ -25,6 +24,35 @@ module Xev
 
     # Wraps the non-blocking stream socket *fd*.
     def initialize(@fd : Int32)
+    end
+
+    # Sends small segments at once instead of coalescing them (TCP_NODELAY).
+    def tcp_nodelay=(value : Bool) : Bool
+      set_option(LibC::IPPROTO_TCP, LibC::TCP_NODELAY, value ? 1 : 0)
+      value
+    end
+
+    def tcp_nodelay? : Bool
+      get_option(LibC::IPPROTO_TCP, LibC::TCP_NODELAY) != 0
+    end
+
+    # Probes idle connections to detect dead peers (SO_KEEPALIVE).
+    def keepalive=(value : Bool) : Bool
+      set_option(LibC::SOL_SOCKET, LibC::SO_KEEPALIVE, value ? 1 : 0)
+      value
+    end
+
+    def keepalive? : Bool
+      get_option(LibC::SOL_SOCKET, LibC::SO_KEEPALIVE) != 0
+    end
+
+    # Enables keepalive: the first probe after *idle*, then one every
+    # *interval*, dropping the connection after *count* unanswered probes.
+    def keepalive(idle : Time::Span, interval : Time::Span, count : Int32) : Nil
+      self.keepalive = true
+      set_option(LibC::IPPROTO_TCP, LibXev::TCP_KEEPIDLE, Math.max(idle.total_seconds.to_i, 1))
+      set_option(LibC::IPPROTO_TCP, LibXev::TCP_KEEPINTVL, Math.max(interval.total_seconds.to_i, 1))
+      set_option(LibC::IPPROTO_TCP, LibXev::TCP_KEEPCNT, count)
     end
 
     # Binds to *address*, allowing reuse of a recently closed port.

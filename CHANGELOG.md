@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- `Loop#run` no longer allocates an array on every iteration while idle,
+  prepare or check hooks are registered.
+- The TCP and UDP socket options are defined on `TCP` and `UDP` directly;
+  the internal `TCPOptions` and `UDPOptions` modules are gone.
+
 ## [1.2.0] - 2026-12-06
 
 ### Added

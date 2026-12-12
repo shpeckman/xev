@@ -50,6 +50,8 @@ module Xev
     @prepare_hooks = [] of Completion
     @check_hooks = [] of Completion
     @idle_hooks = [] of Completion
+    # Copy of the hook list `#run_hooks` walks, reused across iterations.
+    @hook_scratch = [] of Completion
     # Active hooks that do not keep the loop running.
     @passive = 0
     # Whether any hook is registered; the run loop skips them otherwise.
@@ -215,13 +217,17 @@ module Xev
     # Runs the callbacks of *list*, dropping hooks that do not rearm.
     private def run_hooks(list : Array(Completion)) : Nil
       return if list.empty?
-      list.dup.each do |c|
+      scratch = @hook_scratch
+      scratch.concat(list)
+      scratch.each do |c|
         next unless c.state.active? && list.includes?(c)
         @delivered &+= 1 if c.op.idle?
         action = c.callback.call(self, c, Result.new(c.op, 0))
         remove_hook(c) unless action == Action::Rearm || !c.state.active?
         break if @closed
       end
+    ensure
+      @hook_scratch.clear
     end
 
     private def remove_hook(c : Completion) : Nil

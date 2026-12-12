@@ -111,21 +111,6 @@ module Xev
   # Callback invoked when a completion finishes.
   alias Callback = Proc(Loop, Completion, Result, Action?)
 
-  # Raised by `Result#value` when an operation failed.
-  class Error < Exception
-    getter op : Op
-    getter errno : Errno
-
-    def initialize(@op : Op, @errno : Errno)
-      super("#{op.to_s.downcase}: #{errno.message}")
-    end
-
-    # Returns `true` when the operation was canceled.
-    def canceled? : Bool
-      errno.ecanceled?
-    end
-  end
-
   # Outcome of a finished `Completion`.
   #
   # Both backends report the kernel convention: a non-negative value on
