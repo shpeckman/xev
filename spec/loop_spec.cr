@@ -37,6 +37,21 @@ describe Xev::Loop do
       loop.close
     end
 
+    it "fires an expired timer at once as an expiration" do
+      loop = Xev::Loop.new(kind)
+      triggers = [] of Xev::TimerTrigger
+      c = Xev::Completion.new
+      started = Time.instant
+      loop.timer(c, Time::Span.zero) do |_, _, r|
+        triggers << r.trigger
+        triggers.size < 100 ? Xev::Action::Rearm : nil
+      end
+      loop.run
+      (Time.instant - started).should be < 50.milliseconds
+      triggers.should eq Array.new(100, Xev::TimerTrigger::Expiration)
+      loop.close
+    end
+
     it "cancels a timer" do
       loop = Xev::Loop.new(kind)
       trigger = nil

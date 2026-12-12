@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-12
+
+### Fixed
+
+- Under `-Devloop=xev`, `select` with a `timeout` no longer leaks memory
+  while fibers stay busy: each fiber reuses its timeout instead of queuing
+  a new one per `select` until the scheduler next runs the event loop.
+  Two million selects held about 1 GB before and hold under 300 KB now,
+  and a `select` that waits allocates 140 bytes instead of 532.
+- On io_uring, a timer whose deadline already passed fires in about 0.4 µs
+  instead of 12 µs. Under `-Devloop=xev` this speeds up `Fiber.yield`,
+  `sleep` with a tiny span and `select` timeouts that are already due.
+
 ## [1.7.0] - 2026-12-12
 
 ### Added
@@ -331,7 +344,8 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
-[Unreleased]: https://github.com/shpeckman/xev/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/shpeckman/xev/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/shpeckman/xev/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/shpeckman/xev/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/shpeckman/xev/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/shpeckman/xev/compare/v1.4.1...v1.5.0

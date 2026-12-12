@@ -608,11 +608,17 @@ module Xev
         s.opcode = LibUring::OP_SHUTDOWN
         s.len = c.flags.to_u32!
       when .timer?
-        s.opcode = LibUring::OP_TIMEOUT
-        s.fd = -1
-        s.addr = c.deadline_ptr.address
-        s.len = 1
-        s.op_flags = LibUring::IORING_TIMEOUT_ABS
+        if expired?(c)
+          sqe.value = s
+          fail(sqe, c, Errno::ETIME)
+          s = sqe.value
+        else
+          s.opcode = LibUring::OP_TIMEOUT
+          s.fd = -1
+          s.addr = c.deadline_ptr.address
+          s.len = 1
+          s.op_flags = LibUring::IORING_TIMEOUT_ABS
+        end
       when .cancel?
         target = c.target.not_nil!
         if target.pooled
@@ -628,6 +634,15 @@ module Xev
         raise "BUG: #{op} in Uring#prep"
       end
       commit(sqe, s, c, op)
+    end
+
+    # Whether the deadline of timer *c* passed. The kernel completes such a
+    # timeout only after a wake-up round trip of about 10 µs, a no-op at
+    # once.
+    private def expired?(c : Completion) : Bool
+      LibC.clock_gettime(LibC::CLOCK_MONOTONIC, out now)
+      at = c.deadline
+      at.tv_sec < now.tv_sec || (at.tv_sec == now.tv_sec && at.tv_nsec <= now.tv_nsec)
     end
 
     @[NoInline]

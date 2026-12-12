@@ -25,6 +25,30 @@ require "http/client"
       end
     end
 
+    it "keeps select timeouts bounded while fibers stay busy" do
+      channel = Channel(Int32).new
+      done = Channel(Nil).new
+      spawn do
+        while channel.receive? != 0
+        end
+        done.send(nil)
+      end
+      # The receiver is always ready, so the scheduler seldom runs the event
+      # loop; each select's timer stays queued until it does.
+      100_000.times do
+        select
+        when channel.send(1)
+        when timeout(1.second)
+          fail "timed out"
+        end
+      end
+      channel.send(0)
+      done.receive
+      GC.collect
+      stats = GC.stats
+      (stats.heap_size - stats.free_bytes).should be < 16 * 1024 * 1024
+    end
+
     it "reuses select timeouts a channel beat" do
       channel = Channel(Int32).new
       ping = Channel(Int32).new(1)
