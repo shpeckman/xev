@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.2] - 2026-12-12
+
+### Fixed
+
+- `Xev::VERSION` reported 1.2.0 in 1.2.1; it now comes from `shard.yml`.
+
 ## [1.2.1] - 2026-12-12
 
 ### Changed
@@ -122,6 +128,7 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
+[1.2.2]: https://github.com/shpeckman/xev/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/shpeckman/xev/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/shpeckman/xev/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/shpeckman/xev/compare/v1.1.0...v1.1.1
