@@ -27,7 +27,7 @@ Add the dependency to your `shard.yml`:
 dependencies:
   xev:
     github: shpeckman/xev
-    version: ~> 1.1
+    version: ~> 1.2
 ```
 
 Then run `shards install`. Requires Crystal >= 1.21 and Linux; io_uring needs

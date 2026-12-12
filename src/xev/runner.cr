@@ -21,9 +21,11 @@ module Xev
     @async = Async.new
     @wake = Completion.new
     @mutex = Mutex.new
-    @pending = Deque(Loop ->).new
+    @pending = Deque(Request | Proc(Loop, Nil)).new
     # The batch `#drain` runs, swapped with `@pending`; loop thread only.
-    @draining = Deque(Loop ->).new
+    @draining = Deque(Request | Proc(Loop, Nil)).new
+    # Requests of finished `#await` calls, kept for the next ones.
+    @idle = [] of Request
     # Completions in flight by the fiber waiting on them; loop thread only.
     @inflight = {} of Fiber => Completion
     @closing = false
@@ -305,22 +307,7 @@ module Xev
     # Like `#await`, for an operation of *group*: fails with `ECANCELED`
     # without starting once the group is closed.
     protected def await(group : Group, &op : Loop, Completion, Callback ->) : Result
-      await do |l, c, cb|
-        if group.closed?
-          cb.call(l, c, Result.new(Op::Noop, -Errno::ECANCELED.value))
-        else
-          group.ops << c
-          begin
-            op.call(l, c, Callback.new do |loop, comp, r|
-              group.ops.delete(comp)
-              cb.call(loop, comp, r)
-            end)
-          rescue ex
-            group.ops.delete(c)
-            raise ex
-          end
-        end
-      end
+      await(op, group)
     end
 
     # Closes *group* and cancels its operations in flight. Operations of the
@@ -340,37 +327,100 @@ module Xev
       true
     end
 
-    # Hands *op* to the loop thread and suspends until its callback runs.
-    private def await(&op : Loop, Completion, Callback ->) : Result
-      done = Channel(Result | Exception).new(1)
-      fiber = Fiber.current
-      post do |l|
-        c = Completion.new
-        @inflight[fiber] = c
-        begin
-          op.call(l, c, Callback.new do |_, comp, r|
-            @inflight.delete(fiber) if @inflight[fiber]?.same?(comp)
-            done.send(r)
-            nil
-          end)
-        rescue ex
-          @inflight.delete(fiber)
-          done.send(ex)
+    # One `#await` call: the completion, the channel the fiber waits on and
+    # the callback that fills it. Reused by later calls once the fiber has
+    # its result, so an operation allocates nothing beyond its own block.
+    private class Request
+      getter completion = Completion.new
+      getter done = Channel(Result | Exception).new(1)
+      getter callback : Callback = NOOP
+      property fiber : Fiber = Fiber.current
+      property op : Proc(Loop, Completion, Callback, Nil)? = nil
+      property group : Group? = nil
+
+      private NOOP = Callback.new { nil.as(Action?) }
+
+      def initialize(runner : Runner)
+        @callback = Callback.new do |_, c, r|
+          runner.finish(self, c, r)
+          nil
         end
       end
-      result = done.receive
+
+      # Replaces a completion the loop still holds; it then stays with the
+      # operation that holds it.
+      def renew : Completion
+        @completion = Completion.new unless @completion.state.dead?
+        @completion
+      end
+    end
+
+    # Idle requests kept beyond this many are left to the garbage collector.
+    private MAX_IDLE = 1024
+
+    # Hands *op* to the loop thread and suspends until its callback runs.
+    private def await(&op : Loop, Completion, Callback ->) : Result
+      await(op, nil)
+    end
+
+    private def await(op : Proc(Loop, Completion, Callback, Nil), group : Group?) : Result
+      request = @mutex.synchronize do
+        raise RuntimeError.new("Runner is closed") if @closed
+        r = @idle.pop? || Request.new(self)
+        r.fiber = Fiber.current
+        r.op = op
+        r.group = group
+        enqueue(r)
+        r
+      end
+      result = request.done.receive
+      request.op = nil
+      request.group = nil
+      c = request.completion
+      c.buffer = Bytes.empty unless c.op.stat?
+      @mutex.synchronize { @idle << request if @idle.size < MAX_IDLE }
       raise result if result.is_a?(Exception)
       result
+    end
+
+    # Runs on the loop thread: starts the operation of *request*.
+    private def start(l : Loop, request : Request) : Nil
+      c = request.renew
+      c.wide_address = false
+      group = request.group
+      if group && group.closed?
+        request.done.send(Result.new(Op::Noop, -Errno::ECANCELED.value))
+        return
+      end
+      @inflight[request.fiber] = c
+      group.ops << c if group
+      request.op.not_nil!.call(l, c, request.callback)
+    rescue ex
+      @inflight.delete(request.fiber) if @inflight[request.fiber]?.same?(c)
+      group.ops.delete(c) if group && c
+      request.done.send(ex)
+    end
+
+    # Runs on the loop thread when the operation of *request* finished.
+    protected def finish(request : Request, c : Completion, result : Result) : Nil
+      @inflight.delete(request.fiber) if @inflight[request.fiber]?.same?(c)
+      request.group.try &.ops.delete(c)
+      request.done.send(result)
     end
 
     # Runs *block* on the loop thread.
     private def post(&block : Loop ->) : Nil
       @mutex.synchronize do
         raise RuntimeError.new("Runner is closed") if @closed
-        @pending << block
-        # A non-empty queue was already signalled and not yet drained.
-        @async.notify if @pending.size == 1
+        enqueue(block)
       end
+    end
+
+    # Queues *item* for `#drain`; the caller holds `@mutex`.
+    private def enqueue(item : Request | Proc(Loop, Nil)) : Nil
+      @pending << item
+      # A non-empty queue was already signalled and not yet drained.
+      @async.notify if @pending.size == 1
     end
 
     # Runs on the loop thread: submits queued operations and, once `#close`
@@ -382,7 +432,12 @@ module Xev
         {batch, @closed}
       end
       begin
-        ops.each &.call(l)
+        ops.each do |item|
+          case item
+          in Request then start(l, item)
+          in Proc    then item.call(l)
+          end
+        end
       ensure
         ops.clear
         @draining = ops
