@@ -447,6 +447,7 @@ module Xev
     end
 
     private def expire_timers(loop : Loop) : Nil
+      return unless @timers.peek
       now = loop.cached_now
       while (t = @timers.peek) && !later?(t.deadline, now)
         @timers.delete_min

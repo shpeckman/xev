@@ -60,8 +60,8 @@ Benchmark                          io_uring         epoll
 ``runner`` from 8 fibers           606 ns/op        2,127 ns/op
 ``runner`` alone, 5 µs spin        1,167 ns/op      2,014 ns/op
 ``runner`` 8 fibers, 5 µs spin     813 ns/op        2,096 ns/op
-``evloop`` pipe round trips        350,000/s        330,000/s
-``evloop`` TCP round trips         133,000/s        138,000/s
+``evloop`` pipe round trips        371,000/s        344,000/s
+``evloop`` TCP round trips         135,000/s        140,000/s
 =================================  ===============  ===============
 
 Built without ``-Devloop=xev``, ``evloop`` gives Crystal's own epoll event

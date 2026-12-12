@@ -310,8 +310,10 @@ module Xev
       fiber = spawn(name: name) { future.complete { block.call } }
       future.attach(fiber) do
         cancel(fiber)
+        true
       rescue RuntimeError
         # A closed runner already canceled its operations.
+        false
       end
       future
     end

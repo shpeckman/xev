@@ -75,6 +75,24 @@ result.
 ``Future.new`` with ``#resolve`` and ``#reject`` makes one to complete by
 hand.
 
+Combinators wait on several futures without a fiber each:
+
+.. code-block:: crystal
+
+   a = runner.async { runner.read(fd_a, buffer_a).value }
+   b = runner.async { runner.read(fd_b, buffer_b).value }
+   tick = runner.async { runner.timer(10.milliseconds).trigger }
+   Xev::Future.all([a, b]).await       # => [bytes_a, bytes_b]
+   Xev::Future.all(a, tick).await      # => {bytes_a, Xev::TimerTrigger::Expiration}
+   Xev::Future.any(a, b).await         # => bytes of the first read
+   a.then { |n| buffer_a[0, n] }.await # => the bytes themselves
+
+``Future.all`` fails with the first exception one of its futures raises;
+``Future.any`` resolves with the first value and fails only once all of its
+futures failed, leaving the others running. The block of ``#then`` runs in
+the fiber that completes the future, so keep it short. ``#cancel`` on a
+combined future cancels the futures it waits on.
+
 Streams
 -------
 

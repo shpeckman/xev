@@ -163,8 +163,6 @@
         property action : Channel::TimeoutAction?
         property result = Result.new(Op::Noop, 0)
         property qnext : Request?
-        property fd_next : Request?
-        property? tracked = false
         property? timeout_event = false
         # Loop thread only: the fiber side is done with this select timeout.
         property? disarmed = false
@@ -247,10 +245,9 @@
       @head = Atomic(Request?).new(nil)
       # Whether the loop thread sleeps in the kernel and needs a wake-up.
       @polling = Atomic(Bool).new(false)
-      # Loop thread only: fibers to resume, and waiting requests by fd.
+      # Loop thread only: fibers to resume.
       @runnables = [] of Fiber
       @spare = [] of Fiber
-      @pending = {} of Int32 => Request
       # Idle select timeout timers; taken by any thread, returned by the loop
       # thread.
       @timeouts = [] of Request
@@ -337,7 +334,6 @@
       # Called on the loop thread when *req*'s completion finishes.
       # :nodoc:
       def complete(req : Request, result : Result) : Nil
-        untrack(req)
         req.result = result
         if req.kind.cancel?
           settle_timeout(req.peer.not_nil!)
@@ -881,7 +877,6 @@
           if (io = req.io) && io.closed?
             complete(req, Result.new(c.op, -Errno::ECANCELED.value))
           else
-            track(req) if io
             @loop.add(c)
           end
         in .timer?
@@ -904,7 +899,7 @@
             @loop.cancel(target, c, &req.callback)
           end
         in .cancel_fd?
-          cancel_fd(req.fd)
+          @loop.stop_ops_on(req.fd)
         end
       rescue ex
         complete(req, Result.new(req.completion.op, -Errno::EINVAL.value))
@@ -920,46 +915,6 @@
         timer.action = nil
         @timeouts_lock.synchronize do
           @timeouts << timer if @timeouts.size < MAX_IDLE_TIMEOUTS
-        end
-      end
-
-      private def cancel_fd(fd : Int32) : Nil
-        req = @pending[fd]?
-        while req
-          following = req.fd_next
-          c = req.completion
-          @loop.cancel(c, Completion.new) { nil } unless c.state.dead?
-          req = following
-        end
-      end
-
-      private def track(req : Request) : Nil
-        req.fd_next = @pending[req.fd]?
-        @pending[req.fd] = req
-        req.tracked = true
-      end
-
-      private def untrack(req : Request) : Nil
-        return unless req.tracked?
-        req.tracked = false
-        fd = req.fd
-        following = req.fd_next
-        req.fd_next = nil
-        head = @pending[fd]?
-        if head.same?(req)
-          if following
-            @pending[fd] = following
-          else
-            @pending.delete(fd)
-          end
-        else
-          while head
-            if head.fd_next.same?(req)
-              head.fd_next = following
-              break
-            end
-            head = head.fd_next
-          end
         end
       end
     end

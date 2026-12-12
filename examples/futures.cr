@@ -11,7 +11,7 @@ futures = [100, 200, 300].map do |ms|
 end
 slow = runner.async { runner.timer(10.seconds).trigger }
 
-puts "waited for #{futures.sum(&.await)}ms of timers"
+puts "waited for #{Xev::Future.all(futures).then(&.sum).await}ms of timers"
 slow.cancel
 puts "slow timer: #{slow.await}"
 puts "elapsed: #{(Time.instant - started).total_milliseconds.round}ms"

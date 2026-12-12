@@ -32,8 +32,8 @@ Crystal's standard library has event loops of its own, io_uring included
   fibers of any execution context wait on. The standard library runs one loop
   per scheduler.
 - **Futures.** `runner.async` and `Xev.async` return an `Xev::Future` with
-  `await(timeout)` and `cancel`. The standard library has `Channel` and
-  `WaitGroup`.
+  `await(timeout)` and `cancel`, combined with `Future.all`, `Future.any`
+  and `#then`. The standard library has `Channel` and `WaitGroup`.
 - **Cancel and time out one operation.** `runner.cancel(fiber)`,
   `Future#cancel`, `Loop#cancel` and `Loop#delete` stop a single operation,
   and most operations take `timeout:`, `poll`, `splice` and `sendfile`

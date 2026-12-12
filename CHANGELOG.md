@@ -17,6 +17,10 @@ All notable changes to this project are documented here. The format follows
   `#futex_wait` and `#futex_wake`, with `Runner` counterparts; io_uring runs
   them natively where the kernel has the opcode.
 - `Loop#read` takes `multishot: true` with a `BufferRing` (Linux 6.7).
+- `Future.all` waits for several futures and returns their values as an
+  array, or as a tuple with each value's own type; `Future.any` returns the
+  first value; `Future#then` maps a value. They need no fiber per future,
+  and canceling the combined future cancels the futures it waits on.
 - `bench/evloop.cr` measures pipe and TCP round trips through standard
   library `IO`, on xev with `-Devloop=xev` or on Crystal's event loop
   without it; `bench/compare.sh` includes it.
@@ -36,10 +40,16 @@ All notable changes to this project are documented here. The format follows
   got 18% (epoll) to 25% (io_uring) faster and TCP 8–16%; xev now matches
   or beats Crystal's own event loop on TCP and comes within 2% on pipes
   with io_uring.
-
 - `Runner` operations, `Stream` reads and writes and `Listener` accepts no
   longer allocate; they took 32 bytes per call. `Runner#resolve` and the
   watcher waits still allocate one closure.
+- `Loop#now` reads the clock at its first use in a tick instead of at
+  every tick, so ticks without timers skip `clock_gettime`.
+- With `-Devloop=xev`, closing an `IO` stops the operations other fibers
+  wait on through the loop's per-fd operation table, so reads and writes no
+  longer register in a hash. Pipe round trips through standard library `IO`
+  got another 5% (epoll) to 6% (io_uring) faster: xev now beats Crystal's
+  own event loop on pipes with io_uring and comes within 3% with epoll.
 
 ### Fixed
 

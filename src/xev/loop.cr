@@ -36,6 +36,8 @@ module Xev
     @impl : Backend
     @live = LiveSet.new
     @now = LibUring::KernelTimespec.new
+    # Whether `@now` must be read again before its next use.
+    @now_stale = true
     @stopped = false
     @in_run = false
     @closed = false
@@ -141,17 +143,17 @@ module Xev
       @stopped
     end
 
-    # Returns the monotonic time cached at the start of the current tick and
-    # after each wait in the kernel.
+    # Returns the monotonic time cached for the current tick: read at its
+    # first use after the tick starts and after each wait in the kernel.
     def now : Time::Span
-      Time::Span.new(seconds: @now.tv_sec, nanoseconds: @now.tv_nsec.to_i32)
+      ts = cached_now
+      Time::Span.new(seconds: ts.tv_sec, nanoseconds: ts.tv_nsec.to_i32)
     end
 
-    # Refreshes the cached time returned by `#now`.
+    # Refreshes the cached time returned by `#now`: the next use reads the
+    # clock again.
     def update_now : Nil
-      ts = uninitialized LibC::Timespec
-      LibC.clock_gettime(LibC::CLOCK_MONOTONIC, pointerof(ts))
-      @now = LibUring::KernelTimespec.new(tv_sec: ts.tv_sec.to_i64, tv_nsec: ts.tv_nsec.to_i64)
+      @now_stale = true
     end
 
     # Stops every pending operation without running its callback and
@@ -559,12 +561,19 @@ module Xev
       @impl.unregister_fd(fd)
     end
 
+    # :nodoc:
+    # Stops the operations waiting on *fd*, as `#close` does, for the
+    # standard library event loop.
+    def stop_ops_on(fd : Int32) : Nil
+      stop_ops_on(fd, nil)
+    end
+
     # Stops the operations on *fd* other than *close* and those chained
     # before it.
-    private def stop_ops_on(fd : Int32, close : Completion) : Nil
+    private def stop_ops_on(fd : Int32, close : Completion?) : Nil
       doomed = @doomed
       @live.each_on(fd) do |o|
-        doomed << o unless o.same?(close) || precedes?(o, close)
+        doomed << o unless close && (o.same?(close) || precedes?(o, close))
       end
       doomed.each do |o|
         if o.state.adding?
@@ -912,7 +921,17 @@ module Xev
 
     # :nodoc:
     def cached_now : LibUring::KernelTimespec
+      read_now if @now_stale
       @now
+    end
+
+    # Reads the clock; a tick without timers never needs to.
+    @[NoInline]
+    private def read_now : Nil
+      ts = uninitialized LibC::Timespec
+      LibC.clock_gettime(LibC::CLOCK_MONOTONIC, pointerof(ts))
+      @now = LibUring::KernelTimespec.new(tv_sec: ts.tv_sec.to_i64, tv_nsec: ts.tv_nsec.to_i64)
+      @now_stale = false
     end
 
     private IGNORE = Callback.new { nil.as(Action?) }
@@ -1059,8 +1078,9 @@ module Xev
 
     private def deadline(after : Time::Span) : LibUring::KernelTimespec
       span = after.to_i.to_i128 * 1_000_000_000 + after.nanoseconds
-      total = @now.tv_nsec.to_i128 + Math.max(span, 0_i128)
-      sec = @now.tv_sec.to_i128 + total // 1_000_000_000
+      now = cached_now
+      total = now.tv_nsec.to_i128 + Math.max(span, 0_i128)
+      sec = now.tv_sec.to_i128 + total // 1_000_000_000
       return LibUring::KernelTimespec.new(tv_sec: Int64::MAX, tv_nsec: 999_999_999) if sec > Int64::MAX
       LibUring::KernelTimespec.new(tv_sec: sec.to_i64, tv_nsec: (total % 1_000_000_000).to_i64) # semcheck:disable DivModPair (LLVM fuses the division)
     end
