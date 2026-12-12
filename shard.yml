@@ -1,5 +1,5 @@
 name: xev
-version: 1.7.1
+version: 1.7.2
 
 description: |
   Callback-based event loop for Crystal on io_uring and epoll — a port of libxev.

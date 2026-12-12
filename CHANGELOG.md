@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-12
+
+### Fixed
+
+- A loop dropped without `Loop#close` now gives back its epoll or io_uring
+  fds and mappings once the GC collects it. A pending callback that
+  captured the loop used to form a finalization cycle, which the GC never
+  finalizes ("GC Warning: Finalization cycle involving …"), so each such
+  loop leaked its fds. Unclosed `BufferRing`s leaked their mappings the
+  same way.
+- Under `-Devloop=xev`, a pipe or stream socket that the reading fiber
+  refills itself is read directly again. Since 1.4.0 every read after a
+  short one went through the event loop, which made a write followed by a
+  read 1.7 to 2.3 times slower than the standard event loop; reads now
+  learn per fd whether that guess pays off. 16-byte write + read: pipe
+  1140 → 690 ns (epoll) and 1550 → 790 ns (io_uring), standard loop
+  660 ns; Unix socket pair 1660 → 1080 ns and 1950 → 1030 ns, standard
+  1090 ns. Round trips between two fibers keep their speed.
+
 ## [1.7.1] - 2026-12-12
 
 ### Fixed
@@ -344,7 +363,8 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
-[Unreleased]: https://github.com/shpeckman/xev/compare/v1.7.1...HEAD
+[Unreleased]: https://github.com/shpeckman/xev/compare/v1.7.2...HEAD
+[1.7.2]: https://github.com/shpeckman/xev/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/shpeckman/xev/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/shpeckman/xev/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/shpeckman/xev/compare/v1.5.0...v1.6.0

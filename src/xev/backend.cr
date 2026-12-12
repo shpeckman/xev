@@ -11,6 +11,7 @@ module Xev
     @pool_done = Atomic(UInt64).new(0_u64)
     @pool_pending = Atomic(Int32).new(0)
     @wake_fd : Int32 = -1
+    @resources = Resources.new
 
     def initialize(@pool : ThreadPool)
     end
@@ -95,7 +96,7 @@ module Xev
       while @pool_pending.get(:acquire) > 0
         Thread.sleep(1.millisecond)
       end
-      LibC.close(@wake_fd) if @wake_fd >= 0
+      @resources.close(@wake_fd) if @wake_fd >= 0
       @wake_fd = -1
     end
 
@@ -104,7 +105,7 @@ module Xev
       if @wake_fd < 0
         wake_fd = LibC.eventfd(0, LibC::EFD_CLOEXEC | LibC::O_NONBLOCK)
         raise RuntimeError.from_errno("eventfd") if wake_fd < 0
-        @wake_fd = wake_fd
+        @wake_fd = @resources.adopt(wake_fd)
         watch_wakeup(wake_fd)
       end
       c.state = State::Active

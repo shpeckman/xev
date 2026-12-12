@@ -80,8 +80,9 @@ module Xev
 
     def initialize(pool : ThreadPool)
       super(pool)
-      @fd = LibC.epoll_create1(LibC::EPOLL_CLOEXEC)
-      raise RuntimeError.from_errno("epoll_create1") if @fd < 0
+      fd = LibC.epoll_create1(LibC::EPOLL_CLOEXEC)
+      raise RuntimeError.from_errno("epoll_create1") if fd < 0
+      @fd = @resources.adopt(fd)
       @events = Pointer(LibC::EpollEvent).malloc(EVENTS)
     end
 
@@ -164,16 +165,12 @@ module Xev
       return if @closed
       @closed = true
       close_pool
-      LibC.close(@fd)
+      @resources.release
     end
 
     # Forgets the timeout of *c*, which finished.
     def finish(c : Completion) : Nil
       @deadlines.delete(c) unless @deadlines.empty?
-    end
-
-    def finalize
-      close
     end
 
     private def start(loop : Loop, c : Completion) : Nil

@@ -32,11 +32,8 @@ module Xev
 
     @fd : Int32
     @sq_ring : Void*
-    @sq_ring_size : LibC::SizeT
     @cq_ring : Void*
-    @cq_ring_size : LibC::SizeT
     @sqes : LibUring::Sqe*
-    @sqes_size : LibC::SizeT
     @sq_head : UInt32*
     @sq_tail : UInt32*
     @sq_flags : UInt32*
@@ -185,20 +182,21 @@ module Xev
 
     private def initialize(@fd : Int32, params : LibUring::Params, pool : ThreadPool, @setup : UringSetup, @ops : UInt64)
       super(pool)
+      @resources.adopt(@fd)
       @disabled = setup.single_issuer?
       sq_off = params.sq_off
       cq_off = params.cq_off
-      @sq_ring_size = LibC::SizeT.new(sq_off.array) + params.sq_entries * sizeof(UInt32)
-      @cq_ring_size = LibC::SizeT.new(cq_off.cqes) + params.cq_entries * sizeof(LibUring::Cqe)
+      sq_ring_size = LibC::SizeT.new(sq_off.array) + params.sq_entries * sizeof(UInt32)
+      cq_ring_size = LibC::SizeT.new(cq_off.cqes) + params.cq_entries * sizeof(LibUring::Cqe)
       single = params.features & LibUring::IORING_FEAT_SINGLE_MMAP != 0
       if single
-        @sq_ring_size = @cq_ring_size = Math.max(@sq_ring_size, @cq_ring_size)
+        sq_ring_size = cq_ring_size = Math.max(sq_ring_size, cq_ring_size)
       end
 
-      @sq_ring = map(@sq_ring_size, LibUring::IORING_OFF_SQ_RING)
-      @cq_ring = single ? @sq_ring : map(@cq_ring_size, LibUring::IORING_OFF_CQ_RING)
-      @sqes_size = LibC::SizeT.new(params.sq_entries) * sizeof(LibUring::Sqe)
-      @sqes = map(@sqes_size, LibUring::IORING_OFF_SQES).as(LibUring::Sqe*)
+      @sq_ring = map(sq_ring_size, LibUring::IORING_OFF_SQ_RING)
+      @cq_ring = single ? @sq_ring : map(cq_ring_size, LibUring::IORING_OFF_CQ_RING)
+      sqes_size = LibC::SizeT.new(params.sq_entries) * sizeof(LibUring::Sqe)
+      @sqes = map(sqes_size, LibUring::IORING_OFF_SQES).as(LibUring::Sqe*)
 
       sq = @sq_ring.as(UInt8*)
       @sq_head = (sq + sq_off.head).as(UInt32*)
@@ -354,14 +352,7 @@ module Xev
         update.offset = @ring_index.to_u32
         register(LibUring::IORING_UNREGISTER_RING_FDS, pointerof(update).as(Void*), 1)
       end
-      LibC.munmap(@sqes.as(Void*), @sqes_size)
-      LibC.munmap(@cq_ring, @cq_ring_size) unless @cq_ring == @sq_ring
-      LibC.munmap(@sq_ring, @sq_ring_size)
-      LibC.close(@fd)
-    end
-
-    def finalize
-      close
+      @resources.release
     end
 
     def register_buffer_ring(ring : BufferRing, incremental : Bool) : Bool
@@ -460,7 +451,7 @@ module Xev
     private def map(size : LibC::SizeT, offset : Int64) : Void*
       ptr = LibC.mmap(nil, size, LibC::PROT_READ | LibC::PROT_WRITE, LibC::MAP_SHARED | LibC::MAP_POPULATE, @fd, offset)
       raise RuntimeError.from_errno("mmap") if ptr == LibC::MAP_FAILED
-      ptr
+      @resources.adopt(ptr, size)
     end
 
     private def cq_empty? : Bool

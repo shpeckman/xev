@@ -37,6 +37,20 @@ describe Xev::Loop do
       loop.close
     end
 
+    it "frees the fds of an unclosed loop whose callbacks capture it" do
+      open_fds = -> { Dir.children("/proc/self/fd").size }
+      GC.collect
+      before = open_fds.call
+      50.times do
+        loop = Xev::Loop.new(kind)
+        loop.timer(Xev::Completion.new, 1.hour) { loop.stop; nil }
+        loop.run(:no_wait)
+      end
+      GC.collect
+      GC.collect
+      (open_fds.call - before).should be < 10
+    end
+
     it "fires an expired timer at once as an expiration" do
       loop = Xev::Loop.new(kind)
       triggers = [] of Xev::TimerTrigger

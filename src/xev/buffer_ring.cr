@@ -46,9 +46,8 @@ module Xev
 
     @loop : Loop
     @storage : Bytes
-    @mirrored = false
+    @resources = Resources.new
     @ring : LibUring::Buf* = Pointer(LibUring::Buf).null
-    @ring_size : LibC::SizeT = LibC::SizeT.new(0)
     @tail : UInt16 = 0
     @free = Deque(Int32).new
     @closed = false
@@ -72,7 +71,6 @@ module Xev
       raise ArgumentError.new("buffer size must be positive") unless size > 0
       raise ArgumentError.new("a buffer ring is either incremental or bundled") if incremental && bundle
       @storage = bundle ? mirror(count.to_i64 * size) : Bytes.new(count.to_i64 * size)
-      @mirrored = bundle
       @group = loop.next_buffer_group
       register(incremental)
     end
@@ -95,13 +93,8 @@ module Xev
       @closed = true
       return if @ring.null?
       @loop.unregister_buffer_ring(self) unless @loop.closed?
-      LibC.munmap(@ring.as(Void*), @ring_size)
+      @resources.unmap(@ring.as(Void*))
       @ring = Pointer(LibUring::Buf).null
-    end
-
-    def finalize
-      LibC.munmap(@ring.as(Void*), @ring_size) unless @ring.null?
-      LibC.munmap(@storage.to_unsafe.as(Void*), LibC::SizeT.new(@storage.size) * 2) if @mirrored
     end
 
     # :nodoc:
@@ -163,15 +156,15 @@ module Xev
     private def register(incremental : Bool) : Nil
       page = LibC.sysconf(LibC::SC_PAGESIZE).to_u64
       bytes = @count.to_u64 * sizeof(LibUring::Buf)
-      @ring_size = LibC::SizeT.new((bytes + page - 1) // page * page)
-      ptr = LibC.mmap(nil, @ring_size, LibC::PROT_READ | LibC::PROT_WRITE, LibC::MAP_PRIVATE | LibC::MAP_ANONYMOUS, -1, 0)
+      ring_size = LibC::SizeT.new((bytes + page - 1) // page * page)
+      ptr = LibC.mmap(nil, ring_size, LibC::PROT_READ | LibC::PROT_WRITE, LibC::MAP_PRIVATE | LibC::MAP_ANONYMOUS, -1, 0)
       if ptr != LibC::MAP_FAILED
-        @ring = ptr.as(LibUring::Buf*)
+        @ring = @resources.adopt(ptr, ring_size).as(LibUring::Buf*)
         if incremental && @loop.register_buffer_ring(self, incremental: true)
           @incremental = true
           @offsets = Slice(Int32).new(@count, 0)
         elsif !@loop.register_buffer_ring(self, incremental: false)
-          LibC.munmap(ptr, @ring_size)
+          @resources.unmap(ptr)
           @ring = Pointer(LibUring::Buf).null
         end
         unless @ring.null?
@@ -206,7 +199,7 @@ module Xev
             raise RuntimeError.from_os_error("mmap", errno)
           end
         end
-        Bytes.new(base.as(UInt8*), bytes)
+        Bytes.new(@resources.adopt(base, size * 2).as(UInt8*), bytes)
       ensure
         LibC.close(fd)
       end

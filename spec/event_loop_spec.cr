@@ -169,6 +169,28 @@ require "http/client"
       reader.close
       writer.close
     end
+
+    it "reads a pipe whose refills switch between the reading fiber and another" do
+      reader, writer = IO.pipe
+      reader.read_buffering = false
+      writer.sync = true
+      buffer = Bytes.new(64)
+      3.times do |round|
+        # Refilled by the reader itself: each read finds the data.
+        200.times do |i|
+          writer.write("a#{i}".to_slice)
+          String.new(buffer[0, reader.read(buffer)]).should eq "a#{i}"
+        end
+        # Refilled by another fiber after the reader waits.
+        20.times do |i|
+          spawn { writer.write("b#{round}#{i}".to_slice) }
+          String.new(buffer[0, reader.read(buffer)]).should eq "b#{round}#{i}"
+        end
+      end
+      reader.close
+      writer.close
+    end
+
     it "times out a read" do
       reader, writer = IO.pipe
       reader.read_timeout = 10.milliseconds
