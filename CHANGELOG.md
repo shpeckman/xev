@@ -6,6 +6,39 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-12
+
+### Added
+
+- `Future.all` waits for several futures and returns their values as an
+  array, or as a tuple with each value's own type; `Future.any` returns the
+  first value; `Future#then` maps a value. They need no fiber per future,
+  and canceling the combined future cancels the futures it waits on.
+
+### Changed
+
+- `Loop#now` reads the clock at its first use in a tick instead of at
+  every tick, so ticks without timers skip `clock_gettime`.
+- With `-Devloop=xev`, closing an `IO` stops the operations other fibers
+  wait on through the loop's per-fd operation table, so reads and writes no
+  longer register in a hash. Pipe round trips through standard library `IO`
+  got another 5% (epoll) to 6% (io_uring) faster: xev now beats Crystal's
+  own event loop on pipes with io_uring and comes within 3% with epoll.
+
+## [1.3.5] - 2026-12-12
+
+### Changed
+
+- With `-Devloop=xev`, a read that comes back short from a pipe or stream
+  socket makes the next one wait in the loop instead of first trying a read
+  that would fail, and on epoll a short TCP read or write marks the socket
+  not ready, as Tokio does. Pipe round trips through standard library `IO`
+  got 18% (epoll) to 25% (io_uring) faster and TCP 8–16%; xev now matches
+  or beats Crystal's own event loop on TCP and comes within 2% on pipes
+  with io_uring.
+
+## [1.3.4] - 2026-12-12
+
 ### Added
 
 - `Loop#chain` runs the operations started in its block one after another,
@@ -17,10 +50,6 @@ All notable changes to this project are documented here. The format follows
   `#futex_wait` and `#futex_wake`, with `Runner` counterparts; io_uring runs
   them natively where the kernel has the opcode.
 - `Loop#read` takes `multishot: true` with a `BufferRing` (Linux 6.7).
-- `Future.all` waits for several futures and returns their values as an
-  array, or as a tuple with each value's own type; `Future.any` returns the
-  first value; `Future#then` maps a value. They need no fiber per future,
-  and canceling the combined future cancels the futures it waits on.
 - `bench/evloop.cr` measures pipe and TCP round trips through standard
   library `IO`, on xev with `-Devloop=xev` or on Crystal's event loop
   without it; `bench/compare.sh` includes it.
@@ -33,23 +62,26 @@ All notable changes to this project are documented here. The format follows
 - With `-Devloop=xev` on io_uring, writes first try one that completes at
   once (`RWF_NOWAIT`) and go through the ring only when it would block.
 - A `Completion` takes 232 bytes, up from 216.
-- With `-Devloop=xev`, a read that comes back short from a pipe or stream
-  socket makes the next one wait in the loop instead of first trying a read
-  that would fail, and on epoll a short TCP read or write marks the socket
-  not ready, as Tokio does. Pipe round trips through standard library `IO`
-  got 18% (epoll) to 25% (io_uring) faster and TCP 8–16%; xev now matches
-  or beats Crystal's own event loop on TCP and comes within 2% on pipes
-  with io_uring.
+
+## [1.3.3] - 2026-12-12
+
+### Added
+
+- The README compares xev with the standard library event loop.
+
+## [1.3.2] - 2026-12-12
+
+### Changed
+
+- No library changes: a spec helper became a module.
+
+## [1.3.1] - 2026-12-12
+
+### Changed
+
 - `Runner` operations, `Stream` reads and writes and `Listener` accepts no
   longer allocate; they took 32 bytes per call. `Runner#resolve` and the
   watcher waits still allocate one closure.
-- `Loop#now` reads the clock at its first use in a tick instead of at
-  every tick, so ticks without timers skip `clock_gettime`.
-- With `-Devloop=xev`, closing an `IO` stops the operations other fibers
-  wait on through the loop's per-fd operation table, so reads and writes no
-  longer register in a hash. Pipe round trips through standard library `IO`
-  got another 5% (epoll) to 6% (io_uring) faster: xev now beats Crystal's
-  own event loop on pipes with io_uring and comes within 3% with epoll.
 
 ### Fixed
 
@@ -238,6 +270,13 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
+[Unreleased]: https://github.com/shpeckman/xev/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/shpeckman/xev/compare/v1.3.5...v1.4.0
+[1.3.5]: https://github.com/shpeckman/xev/compare/v1.3.4...v1.3.5
+[1.3.4]: https://github.com/shpeckman/xev/compare/v1.3.3...v1.3.4
+[1.3.3]: https://github.com/shpeckman/xev/compare/v1.3.2...v1.3.3
+[1.3.2]: https://github.com/shpeckman/xev/compare/v1.3.1...v1.3.2
+[1.3.1]: https://github.com/shpeckman/xev/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/shpeckman/xev/compare/v1.2.6...v1.3.0
 [1.2.6]: https://github.com/shpeckman/xev/compare/v1.2.5...v1.2.6
 [1.2.5]: https://github.com/shpeckman/xev/compare/v1.2.4...v1.2.5
