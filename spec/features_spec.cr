@@ -336,6 +336,26 @@ describe "file system operations" do
       FileUtils.rm_rf(dir)
       loop.close
     end
+
+    it "stats twice with one completion" do
+      loop = Xev::Loop.new(kind)
+      dir = temp_dir
+      small = File.join(dir, "small")
+      large = File.join(dir, "large")
+      File.write(small, "x")
+      File.write(large, "x" * 100)
+      c = Xev::Completion.new
+      sizes = [] of UInt64
+      loop.stat(c, small) do |l, c, _|
+        sizes << c.stat.not_nil!.size
+        l.stat(c, large) { |_, c, _| sizes << c.stat.not_nil!.size; nil }
+        nil
+      end
+      loop.run
+      sizes.should eq [1_u64, 100_u64]
+      FileUtils.rm_rf(dir)
+      loop.close
+    end
   end
 end
 

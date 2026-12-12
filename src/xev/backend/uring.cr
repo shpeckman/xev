@@ -238,6 +238,8 @@ module Xev
           @to_submit -= Math.min(@to_submit, ret.to_u32)
         end
       end
+      # Timers armed by the callbacks below count from after the wait.
+      loop.update_now if min > 0
       reap(loop)
       drain_pool(loop) if @wake_fd >= 0
     end

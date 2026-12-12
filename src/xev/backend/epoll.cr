@@ -117,6 +117,8 @@ module Xev
         return if errno.eintr?
         raise RuntimeError.from_os_error("epoll_wait", errno)
       end
+      # Timers armed by the callbacks below count from after the wait.
+      loop.update_now if timeout != 0
 
       n.times do |i|
         data = @events[i].data.u64

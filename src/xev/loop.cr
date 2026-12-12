@@ -52,6 +52,8 @@ module Xev
     @idle_hooks = [] of Completion
     # Copy of the hook list `#run_hooks` walks, reused across iterations.
     @hook_scratch = [] of Completion
+    # Finished cancel completions `#delete` reuses.
+    @spare_cancels = [] of Completion
     # Active hooks that do not keep the loop running.
     @passive = 0
     # Whether any hook is registered; the run loop skips them otherwise.
@@ -133,7 +135,8 @@ module Xev
       @stopped
     end
 
-    # Returns the monotonic time cached at the start of the current tick.
+    # Returns the monotonic time cached at the start of the current tick and
+    # after each wait in the kernel.
     def now : Time::Span
       Time::Span.new(seconds: @now.tv_sec, nanoseconds: @now.tv_nsec.to_i32)
     end
@@ -433,7 +436,7 @@ module Xev
     # links are followed unless *follow_symlinks* is `false`.
     def stat(c : Completion, path : String, follow_symlinks : Bool = true, dir : Int32 = LibXev::AT_FDCWD,
              &block : Loop, Completion, Result -> Action?) : Nil
-      c.prepare(Op::Stat, block, dir, Bytes.new(sizeof(LibXev::Statx)),
+      c.prepare(Op::Stat, block, dir, statx_buffer(c),
         flags: follow_symlinks ? 0 : LibXev::AT_SYMLINK_NOFOLLOW)
       c.fs = fs_data(path, mode: LibXev::STATX_BASIC_STATS | LibXev::STATX_BTIME)
       add(c)
@@ -441,7 +444,7 @@ module Xev
 
     # Reads the metadata of open descriptor *fd*; see `#stat`.
     def fstat(c : Completion, fd : Int32, &block : Loop, Completion, Result -> Action?) : Nil
-      c.prepare(Op::Stat, block, fd, Bytes.new(sizeof(LibXev::Statx)), flags: LibXev::AT_EMPTY_PATH)
+      c.prepare(Op::Stat, block, fd, statx_buffer(c), flags: LibXev::AT_EMPTY_PATH)
       c.fs = fs_data("", mode: LibXev::STATX_BASIC_STATS | LibXev::STATX_BTIME)
       add(c)
     end
@@ -576,7 +579,7 @@ module Xev
         @live.remove(c)
       else
         c.callback = IGNORE
-        cancel = Completion.new.prepare(Op::Cancel, IGNORE)
+        cancel = (@spare_cancels.pop? || Completion.new).prepare(Op::Cancel, SPARE)
         cancel.target = c
         submit(cancel)
       end
@@ -636,6 +639,19 @@ module Xev
     end
 
     private IGNORE = Callback.new { nil.as(Action?) }
+
+    # Callback of the cancels `#delete` submits: keeps the completion for reuse.
+    private SPARE = Callback.new { |loop, c| loop.spare_cancel(c); nil.as(Action?) }
+
+    protected def spare_cancel(c : Completion) : Nil
+      @spare_cancels << c
+    end
+
+    # Returns the statx buffer of a previous stat on *c*, or a new one.
+    private def statx_buffer(c : Completion) : Bytes
+      buffer = c.buffer
+      c.op.stat? && buffer.size == sizeof(LibXev::Statx) ? buffer : Bytes.new(sizeof(LibXev::Statx))
+    end
 
     private def check_open : Nil
       raise RuntimeError.new("Loop is closed") if @closed

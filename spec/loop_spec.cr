@@ -460,6 +460,25 @@ describe Xev::Loop do
       loop.close
     end
 
+    it "deletes many pending reads in turn" do
+      loop = Xev::Loop.new(kind)
+      reader, writer = IO.pipe
+      buffer = Bytes.new(8)
+      fired = 0
+      10.times do
+        c = Xev::Completion.new
+        loop.read(c, reader.fd, buffer) { fired += 1; nil }
+        loop.run(:no_wait)
+        loop.delete(c)
+        loop.run
+        c.state.dead?.should be_true
+      end
+      fired.should eq 0
+      reader.close
+      writer.close
+      loop.close
+    end
+
     it "deletes a completion from another callback in the same tick" do
       loop = Xev::Loop.new(kind)
       r1, w1 = IO.pipe
@@ -570,6 +589,24 @@ describe Xev::Loop do
       LibC.close(fd)
       receiver.close
       File.delete(path)
+      loop.close
+    end
+
+    it "does not fire a timer armed from a callback after a blocking wait early" do
+      loop = Xev::Loop.new(kind)
+      reader, writer = IO.pipe
+      armed = fired = Time.instant
+      loop.read(Xev::Completion.new, reader.fd, Bytes.new(1)) do |l|
+        armed = Time.instant
+        l.timer(Xev::Completion.new, 20.milliseconds) { fired = Time.instant; nil }
+        nil
+      end
+      waker = Thread.new { Thread.sleep(50.milliseconds); LibC.write(writer.fd, "x".to_unsafe, 1) }
+      loop.run
+      waker.join
+      (fired - armed).should be >= 20.milliseconds
+      reader.close
+      writer.close
       loop.close
     end
 

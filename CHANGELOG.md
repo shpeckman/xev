@@ -12,6 +12,15 @@ All notable changes to this project are documented here. The format follows
   prepare or check hooks are registered.
 - The TCP and UDP socket options are defined on `TCP` and `UDP` directly;
   the internal `TCPOptions` and `UDPOptions` modules are gone.
+- `Loop#delete` reuses the completions it cancels with, and `Loop#stat` and
+  `Loop#fstat` reuse the metadata buffer of a completion that ran a stat
+  before, instead of allocating each time.
+
+### Fixed
+
+- A timer armed from a callback that ran after the loop waited in the
+  kernel fired early, by as long as the wait took: the loop now refreshes
+  `Loop#now` after each wait.
 
 ## [1.2.0] - 2026-12-06
 
