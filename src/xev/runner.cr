@@ -1,3 +1,5 @@
+require "./runner/*"
+
 module Xev
   # Runs a `Loop` on its own thread and lets fibers wait on its operations.
   #
@@ -30,16 +32,7 @@ module Xev
     @inflight = {} of Fiber => Completion
     @closing = false
     @closed = false
-    # `@pending.size`, readable without the lock.
-    @queued = Atomic(Int32).new(0)
-    # With `@spin`: whether the loop thread may be waiting in the kernel, so
-    # `#enqueue` has to wake it.
-    @blocking = Atomic(Bool).new(true)
-    # Whether an operation finished since the last wait; loop thread only.
-    @busy = false
-    @spin : Time::Span
-    @prepare = Completion.new
-    @check = Completion.new
+    @spinner : Spinner? = nil
 
     # Creates a runner whose loop uses *backend*, *entries*, *thread_pool*
     # and *setup* like `Loop.new`, and starts its thread.
@@ -51,22 +44,12 @@ module Xev
     # a few microseconds is enough.
     def initialize(backend : BackendKind = :auto, entries : Int32 = 256, thread_pool : ThreadPool = ThreadPool.default,
                    setup : UringSetup = UringSetup::None, spin : Time::Span = Time::Span.zero)
-      @spin = spin
       @loop = Loop.new(backend, entries, thread_pool, setup)
       @async.wait(@loop, @wake) do |l, _, _|
         drain(l)
         Action::Rearm unless @closing
       end
-      if spin > Time::Span.zero
-        @loop.prepare(@prepare) do |l, _, _|
-          before_wait(l)
-          Action::Rearm
-        end
-        @loop.check(@check) do |_, _, _|
-          @blocking.set(false, :relaxed)
-          Action::Rearm
-        end
-      end
+      @spinner = Spinner.new(@loop, spin) { |l| drain(l) } if spin > Time::Span.zero
       @context = Fiber::ExecutionContext::Isolated.new("xev-runner") do
         @loop.run
       ensure
@@ -314,23 +297,6 @@ module Xev
       future
     end
 
-    # :nodoc:
-    # The operations of one `Stream` or `Listener`, so closing it cancels
-    # them. `ops` is only touched on the loop thread.
-    class Group
-      @closed = Atomic(Bool).new(false)
-      getter ops = [] of Completion
-
-      def closed? : Bool
-        @closed.get(:acquire)
-      end
-
-      # Marks the group closed; returns whether it was open.
-      def close : Bool
-        !@closed.swap(true, :acquire_release)
-      end
-    end
-
     # Like `#await`, for an operation of *group*: fails with `ECANCELED`
     # without starting once the group is closed.
     protected def await(group : Group, &op : Loop, Completion, Callback ->) : Result
@@ -352,34 +318,6 @@ module Xev
         # The runner closed, which cancels everything anyway.
       end
       true
-    end
-
-    # One `#await` call: the completion, the channel the fiber waits on and
-    # the callback that fills it. Reused by later calls once the fiber has
-    # its result, so an operation allocates nothing beyond its own block.
-    private class Request
-      getter completion = Completion.new
-      getter done = Channel(Result | Exception).new(1)
-      getter callback : Callback = NOOP
-      property fiber : Fiber = Fiber.current
-      property op : Proc(Loop, Completion, Callback, Nil)? = nil
-      property group : Group? = nil
-
-      private NOOP = Callback.new { nil.as(Action?) }
-
-      def initialize(runner : Runner)
-        @callback = Callback.new do |_, c, r|
-          runner.finish(self, c, r)
-          nil
-        end
-      end
-
-      # Replaces a completion the loop still holds; it then stays with the
-      # operation that holds it.
-      def renew : Completion
-        @completion = Completion.new unless @completion.state.dead?
-        @completion
-      end
     end
 
     # Idle requests kept beyond this many are left to the garbage collector.
@@ -430,7 +368,7 @@ module Xev
 
     # Runs on the loop thread when the operation of *request* finished.
     protected def finish(request : Request, c : Completion, result : Result) : Nil
-      @busy = true
+      @spinner.try &.finished
       @inflight.delete(request.fiber) if @inflight[request.fiber]?.same?(c)
       request.group.try &.ops.delete(c)
       request.done.send(result)
@@ -447,31 +385,12 @@ module Xev
     # Queues *item* for `#drain`; the caller holds `@mutex`.
     private def enqueue(item : Request | Proc(Loop, Nil)) : Nil
       @pending << item
-      @queued.set(@pending.size, :sequentially_consistent)
-      if @spin > Time::Span.zero
-        # Pairs with `#before_wait`: either the loop thread sees the queued
-        # item before it waits, or this sees it may wait and wakes it.
-        @async.notify if @blocking.get(:sequentially_consistent) && @blocking.swap(false, :sequentially_consistent)
+      if spinner = @spinner
+        @async.notify if spinner.queued(@pending.size)
       elsif @pending.size == 1
         # A non-empty queue was already signalled and not yet drained.
         @async.notify
       end
-    end
-
-    # Runs on the loop thread before each wait in the kernel when spinning:
-    # after a round that finished operations, waits up to `@spin` for the
-    # next one, then submits what is queued.
-    private def before_wait(l : Loop) : Nil
-      if @busy
-        @busy = false
-        deadline = Time.instant + @spin
-        until @queued.get(:relaxed) > 0 || Time.instant >= deadline
-          Intrinsics.pause
-        end
-      end
-      drain(l) if @queued.get(:acquire) > 0
-      @blocking.set(true, :sequentially_consistent)
-      drain(l) if @queued.get(:sequentially_consistent) > 0
     end
 
     # Runs on the loop thread: submits queued operations and, once `#close`
@@ -480,7 +399,7 @@ module Xev
       ops, closed = @mutex.synchronize do
         batch = @pending
         @pending = @draining
-        @queued.set(0, :relaxed)
+        @spinner.try &.drained
         {batch, @closed}
       end
       begin
