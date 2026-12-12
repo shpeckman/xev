@@ -52,6 +52,19 @@ a canceled result, or ``Xev::Error`` from ``#wait``. ``#close`` cancels
 pending operations the same way and stops the thread; later operations raise
 ``RuntimeError``. Buffers stay borrowed until the call returns.
 
+``#deadline(span) { … }`` bounds a whole block: once *span* passed, the
+operation the calling fiber waits on, and every later one inside the block,
+ends with a timed-out result, so ``Stream`` raises ``IO::TimeoutError``. It
+returns the block's value. Other fibers and thread-pool work are not
+affected; a nested deadline never outlasts the outer one.
+
+.. code-block:: crystal
+
+   runner.deadline(5.seconds) do
+     request = stream.gets
+     stream.puts handle(request)
+   end
+
 Futures
 -------
 
@@ -129,7 +142,10 @@ runner on the same port, so the kernel spreads connections over them:
 ``Stream.connect`` takes a host and port or a ``Socket::Address``,
 ``Stream.unix`` a socket path and ``Stream.open`` a file path and
 ``File.open`` mode; ``Stream.new`` wraps any fd. ``read_timeout`` and
-``write_timeout`` raise ``IO::TimeoutError``. Closing a stream or listener
+``write_timeout`` raise ``IO::TimeoutError``. ``Stream#send_file(file, offset,
+size)`` sends part of a file with sendfile(2), without copying it through user
+space; it flushes buffered writes first and returns the bytes sent. Closing a
+stream or listener
 cancels the operations other fibers wait on: reads raise ``IO::Error`` and
 ``Listener#accept?`` returns ``nil``.
 

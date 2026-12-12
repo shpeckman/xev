@@ -293,6 +293,24 @@ describe Xev::Loop do
       loop.close
     end
 
+    it "writes queued buffers in order, split where positions are not contiguous" do
+      path = File.tempname("xev")
+      file = File.open(path, "w")
+      loop = Xev::Loop.new(kind)
+      xf = Xev::File.new(file)
+      queue = Xev::WriteQueue.new
+      done = [] of Int32
+      { {"aa", 0}, {"bb", 2}, {"dd", 6}, {"ee", 8}, {"cc", 4} }.each do |s, at|
+        xf.queue_pwrite(loop, queue, Xev::Completion.new, s.to_slice, at.to_i64) { |_, _, r| done << r.value; nil }
+      end
+      loop.run
+      done.should eq [2] * 5
+      file.close
+      File.read(path).should eq "aabbccddee"
+      File.delete(path)
+      loop.close
+    end
+
     it "closes with a pool task in flight" do
       path = File.tempname("xev")
       File.write(path, "x" * 4096)

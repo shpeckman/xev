@@ -13,6 +13,51 @@ describe Xev::Runner do
       runner.close
     end
 
+    it "times out the operations of a block after its deadline" do
+      runner = Xev::Runner.new(kind)
+      reader, writer = IO.pipe
+      buffer = Bytes.new(4)
+      started = Time.instant
+      results = runner.deadline(30.milliseconds) do
+        first = runner.read(reader.fd, buffer)
+        {first, runner.read(reader.fd, buffer)}
+      end
+      results.map(&.timed_out?).should eq({true, true})
+      (Time.instant - started).should be < 1.second
+      spawn { runner.write(writer.fd, "ping".to_slice) }
+      runner.read(reader.fd, buffer).value.should eq 4
+      runner.close
+      reader.close
+      writer.close
+    end
+
+    it "keeps an inner deadline within the outer one" do
+      runner = Xev::Runner.new(kind)
+      reader, writer = IO.pipe
+      buffer = Bytes.new(4)
+      started = Time.instant
+      inner = runner.deadline(30.milliseconds) do
+        runner.deadline(10.seconds) { runner.read(reader.fd, buffer) }
+      end
+      inner.timed_out?.should be_true
+      (Time.instant - started).should be < 1.second
+      runner.deadline(1.second) { runner.timer(1.millisecond).trigger }.should eq Xev::TimerTrigger::Expiration
+      runner.close
+      reader.close
+      writer.close
+    end
+
+    it "times out a stream read inside a deadline" do
+      runner = Xev::Runner.new(kind)
+      reader, writer = IO.pipe
+      stream = Xev::Stream.new(runner, reader.fd, close_fd: false)
+      expect_raises(IO::TimeoutError) { runner.deadline(20.milliseconds) { stream.gets } }
+      stream.close
+      runner.close
+      reader.close
+      writer.close
+    end
+
     it "reads what another fiber writes" do
       runner = Xev::Runner.new(kind)
       reader, writer = IO.pipe

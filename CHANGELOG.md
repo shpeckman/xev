@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-12
+
+### Added
+
+- `Runner#deadline(span) { … }` times out every operation the calling fiber
+  waits on once *span* passed, until the block returns; `Stream` raises
+  `IO::TimeoutError`. Nested deadlines never outlast the outer one.
+- `Stream#send_file(file, offset, size)` sends a file with sendfile(2),
+  without copying it through user space.
+
+### Changed
+
+- `WriteQueue` sends the writes queued behind the one in flight as one
+  `writev` (contiguous positions for `queue_pwrite`), and writes through a
+  completion of its own instead of the one passed to each write.
+
 ## [1.6.0] - 2026-12-12
 
 ### Added
@@ -315,7 +331,8 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
-[Unreleased]: https://github.com/shpeckman/xev/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/shpeckman/xev/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/shpeckman/xev/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/shpeckman/xev/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/shpeckman/xev/compare/v1.4.1...v1.5.0
 [1.4.0]: https://github.com/shpeckman/xev/compare/v1.3.5...v1.4.0

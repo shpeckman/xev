@@ -103,6 +103,33 @@ describe Xev::Stream do
       runner.close
     end
 
+    it "sends a file without copying it" do
+      runner = Xev::Runner.new(kind)
+      dir = temp_dir
+      path = File.join(dir, "data")
+      content = String.build { |io| 20_000.times { |i| io << (i % 10) } }
+      File.write(path, content)
+      a, b = Xev::UNIX.pair
+      stream = Xev::Stream.new(runner, a.fd)
+      received = Channel(String).new
+      spawn do
+        peer = Xev::Stream.new(runner, b.fd)
+        received.send(peer.gets_to_end)
+        peer.close
+      end
+      File.open(path) do |file|
+        stream.print "head:"
+        stream.send_file(file, 10, 15_000).should eq 15_000
+        stream.send_file(file, 19_990).should eq 10
+        stream.send_file(file, 30_000).should eq 0
+        file.pos.should eq 0
+      end
+      stream.close
+      received.receive.should eq "head:" + content[10, 15_000] + content[19_990..]
+      FileUtils.rm_rf(dir)
+      runner.close
+    end
+
     it "refuses a connection to a closed port" do
       runner = Xev::Runner.new(kind)
       listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)

@@ -212,6 +212,33 @@ module Xev
       end
     end
 
+    # Sends *size* bytes of *file* from *offset* on, or up to its end when
+    # *size* is `nil`, without copying them through user space; see
+    # sendfile(2). Returns the bytes sent, fewer than *size* only when the
+    # file ends first.
+    #
+    # Data written to the stream before is flushed first. The position of
+    # *file* does not move. Raises `IO::TimeoutError` after `#write_timeout`
+    # passed in one step, and `IO::Error` when the stream is closed.
+    def send_file(file : IO::FileDescriptor, offset : Int64 = 0, size : Int64? = nil) : Int64
+      check_open
+      raise ArgumentError.new("negative offset") if offset < 0
+      raise ArgumentError.new("negative size") if size && size < 0
+      flush
+      left = size || Math.max(file.info.size - offset, 0_i64)
+      sent = 0_i64
+      while left > 0
+        # sendfile(2) moves at most 0x7ffff000 bytes per call.
+        args = {@fd, file.fd, Math.min(left, 0x7ffff000_i64).to_i32, offset + sent, @write_timeout}
+        result = @runner.await(@group, pointerof(args)) { |l, c, cb, a| l.sendfile(c, *a.value, &cb) }
+        fail(result, "sendfile", "Write timed out") if result.raw < 0
+        break if result.raw == 0
+        sent += result.raw
+        left -= result.raw
+      end
+      sent
+    end
+
     # Yields how to try the system call directly, unless the stream must
     # always use the runner or is closing. Returns the block's value.
     private def direct(& : Direct -> Int32?) : Int32?

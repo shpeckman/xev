@@ -91,10 +91,12 @@ Ordered writes
 
 ``#write`` performs one write, which may be short, and several writes in
 flight on one fd have no order. ``queue_write`` (and ``File#queue_pwrite``)
-appends to a ``WriteQueue`` instead: one write runs at a time, short writes
-resubmit the rest of the buffer, and each callback runs once its whole buffer
-was written, in submission order, with ``Result#value`` returning the buffer
-size.
+appends to a ``WriteQueue`` instead: one write runs at a time, the writes
+queued behind it go out together as one ``writev``, short writes resubmit the
+rest, and each callback runs once its whole buffer was written, in submission
+order, with ``Result#value`` returning the buffer size. The queue writes
+through a completion of its own; the one passed to ``queue_write`` comes back
+to the callback.
 
 .. code-block:: crystal
 

@@ -38,8 +38,11 @@ Crystal's standard library has event loops of its own, io_uring included
 - **Cancel and time out one operation.** `runner.cancel(fiber)`,
   `Future#cancel`, `Loop#cancel` and `Loop#delete` stop a single operation,
   and most operations take `timeout:`, `poll`, `splice` and `sendfile`
-  included. The standard library cancels by closing the fd and times out only
-  reads, writes and connects.
+  included; `runner.deadline(5.seconds) { … }` times out every operation a
+  block waits on. The standard library cancels by closing the fd and times
+  out only reads, writes and connects.
+- **Files to sockets without copying.** `Stream#send_file(file, offset, size)`
+  sends a file over a stream with sendfile(2).
 - **File system calls, blocking work and DNS off the thread.** `stat`,
   `fstat`, `fsync`, `rename`, `unlink`, `mkdir`, `link`, `symlink`,
   `getxattr`, `setxattr`, `fadvise` and `sync_file_range` run on io_uring or
@@ -48,7 +51,8 @@ Crystal's standard library has event loops of its own, io_uring included
   scheduler's thread, which blocks it.
 - **Watchers.** `Inotify` for file and directory changes, `Process` for child
   exits through a pidfd, `Signal` for signals as loop events, `Async` for
-  cross-thread wake-ups, and `File` with ordered `WriteQueue` writes over any
+  cross-thread wake-ups, and `File` with ordered `WriteQueue` writes, batched
+  into one `writev`, over any
   fd, ptys included.
 - **io_uring features.** Multishot `accept` and `recv`, `BufferRing` with
   incremental and bundled receives, zero-copy `send` and `sendmsg`,

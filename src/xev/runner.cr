@@ -34,6 +34,8 @@ module Xev
     @idle = [] of Request
     # Completions in flight by the fiber waiting on them; loop thread only.
     @inflight = {} of Fiber => Completion
+    # Innermost `#deadline` of each fiber inside one; loop thread only.
+    @deadlines = {} of Fiber => Deadline
     @closing = false
     @closed = false
     @spinner : Spinner? = nil
@@ -78,6 +80,33 @@ module Xev
       post do |l|
         if c = @inflight[fiber]?
           l.cancel(c, Completion.new) { nil } if c.state.active? || c.state.adding?
+        end
+      end
+    end
+
+    # Runs the block and returns its value; the operations the calling fiber
+    # waits on once *span* passed end with a timed-out `Result`
+    # (`Result#timed_out?`), so the `IO` of `Stream` raises
+    # `IO::TimeoutError`. Operations of other fibers, and those on the thread
+    # pool, are not affected. An inner deadline cannot outlast an outer one.
+    #
+    # ```
+    # runner.deadline(5.seconds) do
+    #   request = stream.gets
+    #   stream.puts(handle(request))
+    # end
+    # ```
+    def deadline(span : Time::Span, & : -> T) : T forall T
+      fiber = Fiber.current
+      at = Time.instant + span
+      post { |l| push_deadline(l, fiber, at) }
+      begin
+        yield
+      ensure
+        begin
+          post { |l| pop_deadline(l, fiber) }
+        rescue RuntimeError
+          # The runner closed: its loop thread holds no deadline any more.
         end
       end
     end
@@ -413,6 +442,10 @@ module Xev
         request.done.send(Result.new(Op::Noop, -Errno::ECANCELED.value))
         return
       end
+      if !@deadlines.empty? && @deadlines[request.fiber]?.try &.expired?
+        request.done.send(Result.new(Op::Noop, -Errno::ETIMEDOUT.value))
+        return
+      end
       @inflight[request.fiber] = c
       group.ops << c if group
       request.op.not_nil!.call(l, c, request.callback, request.args)
@@ -427,7 +460,66 @@ module Xev
       @spinner.try &.finished
       @inflight.delete(request.fiber) if @inflight[request.fiber]?.same?(c)
       request.group.try &.ops.delete(c)
+      if result.canceled? && !@deadlines.empty? && @deadlines[request.fiber]?.try &.expired?
+        result = Result.new(result.op, -Errno::ETIMEDOUT.value)
+      end
       request.done.send(result)
+    end
+
+    # A `#deadline` of one fiber, inside *outer* if nested.
+    private class Deadline
+      getter outer : Deadline?
+      getter timer = Completion.new
+      property? expired = false
+
+      def initialize(@outer : Deadline?)
+      end
+    end
+
+    # Runs on the loop thread: makes *at* the deadline of *fiber*.
+    private def push_deadline(l : Loop, fiber : Fiber, at : Time::Instant) : Nil
+      outer = @deadlines[fiber]?
+      d = @deadlines[fiber] = Deadline.new(outer)
+      if outer && outer.expired?
+        d.expired = true
+        return
+      end
+      left = at - Time.instant
+      if left <= Time::Span.zero
+        d.expired = true
+        return
+      end
+      l.timer(d.timer, left) do |l, _, result|
+        expire(l, fiber, d) unless result.canceled?
+        nil
+      end
+    end
+
+    # Runs on the loop thread when the deadline *d* of *fiber* passed:
+    # cancels the operation *fiber* waits on, and those of inner deadlines
+    # follow.
+    private def expire(l : Loop, fiber : Fiber, d : Deadline) : Nil
+      d.expired = true
+      inner = @deadlines[fiber]?
+      while inner && !inner.same?(d)
+        inner.expired = true
+        inner = inner.outer
+      end
+      return unless @deadlines[fiber]?.try &.expired?
+      if (c = @inflight[fiber]?) && (c.state.active? || c.state.adding?)
+        l.cancel(c, Completion.new) { nil }
+      end
+    end
+
+    # Runs on the loop thread: ends the innermost deadline of *fiber*.
+    private def pop_deadline(l : Loop, fiber : Fiber) : Nil
+      return unless d = @deadlines[fiber]?
+      l.delete(d.timer) unless d.timer.state.dead?
+      if outer = d.outer
+        @deadlines[fiber] = outer
+      else
+        @deadlines.delete(fiber)
+      end
     end
 
     # Runs *block* on the loop thread.
