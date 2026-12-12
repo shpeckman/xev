@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-12
+
+### Added
+
+- `Loop#interval(c, period)` fires every *period* while its callback returns
+  `Action::Rearm`, skipping ticks a busy loop missed.
+- `Loop#batch_wait(count, wait)` makes each io_uring wait gather *count*
+  completions or last *wait* (`min_wait_usec`, Linux 6.12).
+- `BufferRing.new(…, incremental: true)` fills buffers part by part
+  (`IOU_PBUF_RING_INC`, Linux 6.12), and `bundle: true` lets one `recv` fill
+  several buffers into one contiguous slice (`IORING_RECVSEND_BUNDLE`, Linux
+  6.10). Both modes serve one read at a time.
+
 ## [1.5.0] - 2026-12-12
 
 ### Added
@@ -302,7 +315,8 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
-[Unreleased]: https://github.com/shpeckman/xev/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/shpeckman/xev/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/shpeckman/xev/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/shpeckman/xev/compare/v1.4.1...v1.5.0
 [1.4.0]: https://github.com/shpeckman/xev/compare/v1.3.5...v1.4.0
 [1.3.5]: https://github.com/shpeckman/xev/compare/v1.3.4...v1.3.5

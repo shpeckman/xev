@@ -27,6 +27,18 @@ the buffer goes back to the ring when the callback returns. An empty ring
 fails the operation with ``Errno::ENOBUFS``. ``BufferRing#kernel?`` reports
 whether the kernel or xev manages it.
 
+Two modes make large buffers go further. Both serve one read at a time;
+starting a second read on the ring raises ``ArgumentError``.
+
+- ``incremental: true`` (``IOU_PBUF_RING_INC``, Linux 6.12): a read takes only
+  the bytes it needs from a buffer and the next read continues in the rest,
+  so small messages share one buffer. ``BufferRing#incremental?`` reports
+  whether the kernel accepted the mode.
+- ``bundle: true`` (``IORING_RECVSEND_BUNDLE``, Linux 6.10): one ``recv``
+  fills several consecutive buffers, so a burst arrives in one callback.
+  ``Result#buffer`` stays one contiguous slice, as the storage is mapped
+  twice in a row; ``count * size`` must be a multiple of the page size.
+
 Zero-copy send
 --------------
 
@@ -56,6 +68,23 @@ Without ``:sq_poll`` or ``:defer_taskrun``, loops use
 ``IORING_SETUP_COOP_TASKRUN`` (Linux 5.19), which spares the loop's thread an
 interrupt per completion. Each loop also registers its ring fd with the thread
 that runs it (Linux 5.18), saving a file lookup on every ``io_uring_enter``.
+
+Interval timers
+---------------
+
+``Loop#interval(c, 1.second) { … Xev::Action::Rearm }`` fires every period
+while the callback returns ``Rearm``. Ticks a busy loop missed are skipped, so
+the timer keeps its phase. It runs on epoll too.
+
+Batched waits
+-------------
+
+``Loop#batch_wait(16, 50.microseconds)`` makes each wait last until 16
+completions arrived, or until 50 µs passed since the first
+(``IORING_ENTER_EXT_ARG`` with ``min_wait_usec``, Linux 6.12). A busy loop then
+runs its callbacks in fewer, larger batches, each completion waiting up to
+that long. ``batch_wait(1, Time::Span.zero)`` turns it off; it returns
+``false`` on epoll or older kernels.
 
 Busy polling
 ------------

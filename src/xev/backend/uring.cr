@@ -78,6 +78,9 @@ module Xev
     # table is per thread. `-1` when unregistered, `-2` when the kernel
     # refused (before 5.18).
     @ring_index = -1
+    @wait_count = 1_u32
+    @wait_usec = 0_u32
+    @features = 0_u32
     @ring_thread : Thread? = nil
     @buffer_rings = [] of BufferRing
 
@@ -204,6 +207,7 @@ module Xev
       @sq_array = (sq + sq_off.array).as(UInt32*)
       @sq_mask = (sq + sq_off.ring_mask).as(UInt32*).value
       @sq_entries = params.sq_entries
+      @features = params.features
       @local_tail = @sq_tail.value
       @link_ts = Pointer(LibUring::KernelTimespec).malloc(params.sq_entries)
 
@@ -264,7 +268,7 @@ module Xev
       flush_overflow unless @overflow.empty?
       arm_wake if @wake_fd >= 0 && !@wake_armed
 
-      min = wait && cq_empty? ? 1_u32 : 0_u32
+      min = wait && cq_empty? ? @wait_count : 0_u32
       Atomic::Ops.store(@sq_tail, @local_tail, :release, volatile: true)
       flags = 0_u32
       flags |= LibUring::IORING_ENTER_GETEVENTS if min > 0 || @setup.defer_taskrun?
@@ -286,7 +290,15 @@ module Xev
           fd = index
           flags |= LibUring::IORING_ENTER_REGISTERED_RING
         end
-        ret = LibC.syscall(LibUring::SYS_IO_URING_ENTER, fd, submit, min, flags, Pointer(Void).null, 0)
+        ret = if min > 1
+                # Waits for *min* completions, or for any once the batch
+                # wait elapsed.
+                arg = LibUring::GeteventsArg.new(min_wait_usec: @wait_usec)
+                LibC.syscall(LibUring::SYS_IO_URING_ENTER, fd, submit, min, flags | LibUring::IORING_ENTER_EXT_ARG,
+                  pointerof(arg), sizeof(LibUring::GeteventsArg))
+              else
+                LibC.syscall(LibUring::SYS_IO_URING_ENTER, fd, submit, min, flags, Pointer(Void).null, 0)
+              end
         if ret < 0
           errno = Errno.value
           raise RuntimeError.from_os_error("io_uring_enter", errno) unless errno.eintr? || errno.eagain? || errno.ebusy?
@@ -352,11 +364,12 @@ module Xev
       close
     end
 
-    def register_buffer_ring(ring : BufferRing) : Bool
+    def register_buffer_ring(ring : BufferRing, incremental : Bool) : Bool
       reg = LibUring::BufReg.new
       reg.ring_addr = ring.ring_address
       reg.ring_entries = ring.count.to_u32
       reg.bgid = ring.group
+      reg.flags = LibUring::IOU_PBUF_RING_INC if incremental
       return false unless register(LibUring::IORING_REGISTER_PBUF_RING, pointerof(reg).as(Void*), 1)
       @buffer_rings << ring
       true
@@ -406,6 +419,13 @@ module Xev
       return if @fixed_buffers.empty?
       register(LibUring::IORING_UNREGISTER_BUFFERS, Pointer(Void).null, 0)
       @fixed_buffers.clear
+    end
+
+    def batch_wait(count : Int32, wait : Time::Span) : Bool
+      return false if @features & LibUring::IORING_FEAT_MIN_TIMEOUT == 0
+      @wait_usec = wait.total_microseconds.clamp(0, UInt32::MAX).to_u32
+      @wait_count = @wait_usec == 0 ? 1_u32 : count.clamp(1, @sq_entries.to_i32).to_u32
+      true
     end
 
     def busy_poll(timeout : Time::Span?, prefer : Bool) : Bool
@@ -860,6 +880,9 @@ module Xev
         else
           c.multishot = false
         end
+        if ring.bundle? && c.op.recv? && @features & LibUring::IORING_FEAT_RECVSEND_BUNDLE != 0
+          s.ioprio |= LibUring::IORING_RECVSEND_BUNDLE
+        end
         sqe.value = s
       else
         c.multishot = false
@@ -988,7 +1011,7 @@ module Xev
         # The callback stopped: drop the results still in flight.
         LibC.close(res) if c.op.accept? && res >= 0
         if flags & LibUring::IORING_CQE_F_BUFFER != 0
-          c.buffer_ring.try &.recycle((flags >> LibUring::IORING_CQE_BUFFER_SHIFT).to_i32)
+          c.buffer_ring.try &.release((flags >> LibUring::IORING_CQE_BUFFER_SHIFT).to_i32, res, flags)
         end
         loop.complete_stopped(c) unless more
         return

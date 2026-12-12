@@ -410,6 +410,7 @@ module Xev
              &block : Loop, Completion, Result -> Action?) : Nil
       check_multishot(multishot, timeout)
       c.prepare(Op::Read, block, fd)
+      ring.claim(c)
       c.ring = true
       c.buffer_ring = ring
       c.multishot = multishot && @backend.io_uring?
@@ -465,6 +466,7 @@ module Xev
              &block : Loop, Completion, Result -> Action?) : Nil
       check_multishot(multishot, timeout)
       c.prepare(Op::Recv, block, fd, flags: flags)
+      ring.claim(c)
       c.ring = true
       c.buffer_ring = ring
       c.multishot = multishot && @backend.io_uring?
@@ -903,6 +905,23 @@ module Xev
       add(c)
     end
 
+    # Fires *block* every *period*, the first time *period* after `#now`,
+    # for as long as it returns `Action::Rearm`. Ticks a busy loop missed are
+    # skipped, so the timer keeps its phase instead of firing in a burst.
+    #
+    # ```
+    # loop.interval(c, 1.second) { |_, _, r| r.canceled? ? nil : Xev::Action::Rearm }
+    # ```
+    #
+    # `#timer_reset` on a running interval moves its next tick; later ticks
+    # follow from it. Raises `ArgumentError` unless *period* is positive.
+    def interval(c : Completion, period : Time::Span, &block : Loop, Completion, Result -> Action?) : Nil
+      raise ArgumentError.new("interval period must be positive") unless period.positive?
+      c.prepare(Op::Timer, block, offset: period.total_nanoseconds.to_i64.clamp(1_i64, Int64::MAX))
+      c.deadline = deadline(period)
+      add(c)
+    end
+
     # Moves timer *c* to fire *after* from `#now` with *block*, starting it
     # when it is not running.
     #
@@ -961,7 +980,7 @@ module Xev
       if c.state.adding? || @impl.delete(c)
         if (ring = c.buffer_ring) && (bid = c.buffer_id) >= 0
           c.buffer_id = -1
-          ring.recycle(bid)
+          ring.release(bid, 0, 0_u32)
         end
         finish_timeout(c) if c.timeout_ns > 0
         c.held = false
@@ -1015,6 +1034,19 @@ module Xev
       @impl.unregister_buffers
     end
 
+    # Makes each wait of the loop for completions last until *count* have
+    # arrived, or until *wait* has passed since the first, so a busy loop
+    # runs its callbacks in fewer, larger batches; a *count* of `1` or a zero
+    # *wait* turns it off. Returns `false` on epoll or when the kernel lacks
+    # it (before Linux 6.12).
+    #
+    # Batching delays each completion by up to *wait*. *count* is capped at
+    # the ring size.
+    def batch_wait(count : Int32, wait : Time::Span) : Bool
+      check_open
+      @impl.batch_wait(count, wait)
+    end
+
     # Makes the loop busy-poll the network devices of its sockets for up to
     # *timeout* when it waits for completions, which trades CPU time for
     # lower receive latency; `nil` turns it off. With *prefer*, the device's
@@ -1035,8 +1067,8 @@ module Xev
       group
     end
 
-    protected def register_buffer_ring(ring : BufferRing) : Bool
-      @impl.register_buffer_ring(ring)
+    protected def register_buffer_ring(ring : BufferRing, incremental : Bool) : Bool
+      @impl.register_buffer_ring(ring, incremental)
     end
 
     protected def unregister_buffer_ring(ring : BufferRing) : Nil
@@ -1152,7 +1184,25 @@ module Xev
 
       unchain(c, chain_ok?(c, res)) if c.chain_prev || c.chain_next
       action = invoke(c, res, flags)
-      action == Action::Rearm && c.state.dead?
+      return false unless action == Action::Rearm && c.state.dead?
+      next_tick(c) if op.timer? && c.offset > 0
+      true
+    end
+
+    # Moves interval *c* to its first tick after `#now`.
+    private def next_tick(c : Completion) : Nil
+      period = c.offset.to_i128
+      last = c.deadline
+      at = last.tv_sec.to_i128 * 1_000_000_000 + last.tv_nsec + period
+      now = cached_now
+      current = now.tv_sec.to_i128 * 1_000_000_000 + now.tv_nsec
+      at += ((current - at) // period + 1) * period if at <= current
+      sec = at // 1_000_000_000
+      c.deadline = if sec > Int64::MAX
+                     LibUring::KernelTimespec.new(tv_sec: Int64::MAX, tv_nsec: 999_999_999)
+                   else
+                     LibUring::KernelTimespec.new(tv_sec: sec.to_i64, tv_nsec: (at % 1_000_000_000).to_i64) # semcheck:disable DivModPair
+                   end
     end
 
     @[NoInline]
@@ -1183,11 +1233,11 @@ module Xev
       end
       c.buffer_id = -1
       c.buffer = Bytes.empty
-      data = bid >= 0 ? ring.slot(bid).to_unsafe : Pointer(UInt8).null
+      data = bid >= 0 ? ring.data(bid) : Pointer(UInt8).null
       begin
         c.callback.call(self, c, Result.new(op, res, res == 0, data))
       ensure
-        ring.recycle(bid) if bid >= 0
+        ring.release(bid, res, flags) if bid >= 0
       end
     end
 
@@ -1197,7 +1247,7 @@ module Xev
       bid = flags & LibUring::IORING_CQE_F_BUFFER != 0 ? (flags >> LibUring::IORING_CQE_BUFFER_SHIFT).to_i32 : c.buffer_id
       c.buffer_id = -1
       c.buffer = Bytes.empty
-      ring.recycle(bid) if bid >= 0
+      ring.release(bid, 0, flags) if bid >= 0
     end
 
     private def deadline(after : Time::Span) : LibUring::KernelTimespec

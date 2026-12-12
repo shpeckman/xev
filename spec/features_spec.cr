@@ -201,6 +201,87 @@ describe "multishot and buffer rings" do
       loop.close
     end
 
+    it "fills a buffer part by part in incremental mode" do
+      loop = Xev::Loop.new(kind)
+      a, b = Xev::UNIX.pair(:seqpacket)
+      ring = Xev::BufferRing.new(loop, 2, 4096, incremental: true)
+      ring.incremental?.should eq(kind.io_uring? && Xev::Backend::Uring.kernel_at_least?(6, 12))
+      received = [] of String
+      addresses = [] of UInt64
+      c = Xev::Completion.new
+      3.times do |i|
+        msg = "msg#{i}"
+        LibC.write(a.fd, msg.to_unsafe, msg.bytesize)
+        loop.recv(c, b.fd, ring) do |_, _, r|
+          buffer = r.buffer.not_nil!
+          received << String.new(buffer)
+          addresses << buffer.to_unsafe.address
+          nil
+        end
+        loop.run
+      end
+      received.should eq ["msg0", "msg1", "msg2"]
+      if ring.incremental?
+        addresses[1].should eq addresses[0] + 4
+        addresses[2].should eq addresses[0] + 8
+      end
+      ring.close
+      LibC.close(a.fd)
+      LibC.close(b.fd)
+      loop.close
+    end
+
+    it "receives a burst across buffers in bundle mode" do
+      loop = Xev::Loop.new(kind)
+      a, b = Xev::UNIX.pair
+      ring = Xev::BufferRing.new(loop, 4, 1024, bundle: true)
+      ring.bundle?.should be_true
+      sent = IO::Memory.new
+      received = IO::Memory.new
+      c = Xev::Completion.new
+      calls = 0
+      2.times do |round|
+        chunk = Bytes.new(3000) { |i| ((i + round * 7) % 251).to_u8 }
+        LibC.write(a.fd, chunk, chunk.size).should eq 3000
+        sent.write(chunk)
+        while received.size < sent.size
+          loop.recv(c, b.fd, ring) do |_, _, r|
+            received.write(r.buffer.not_nil!)
+            calls += 1
+            nil
+          end
+          loop.run
+        end
+      end
+      received.to_slice.should eq sent.to_slice
+      calls.should be < 6 if kind.io_uring? && Xev::Backend::Uring.kernel_at_least?(6, 10)
+      ring.close
+      LibC.close(a.fd)
+      LibC.close(b.fd)
+      loop.close
+    end
+
+    it "lets one read at a time use an incremental or bundled ring" do
+      loop = Xev::Loop.new(kind)
+      a, b = Xev::UNIX.pair
+      ring = Xev::BufferRing.new(loop, 4, 1024, bundle: true)
+      loop.recv(Xev::Completion.new, b.fd, ring) { nil }
+      expect_raises(ArgumentError) { loop.recv(Xev::Completion.new, b.fd, ring) { nil } }
+      LibC.write(a.fd, "x".to_unsafe, 1)
+      loop.run
+      ring.close
+      LibC.close(a.fd)
+      LibC.close(b.fd)
+      loop.close
+    end
+
+    it "rejects a ring that is both incremental and bundled, or a bundle off page size" do
+      loop = Xev::Loop.new(kind)
+      expect_raises(ArgumentError) { Xev::BufferRing.new(loop, 4, 1024, incremental: true, bundle: true) }
+      expect_raises(ArgumentError) { Xev::BufferRing.new(loop, 4, 100, bundle: true) }
+      loop.close
+    end
+
     it "rejects ring sizes that are not powers of two" do
       loop = Xev::Loop.new(kind)
       expect_raises(ArgumentError) { Xev::BufferRing.new(loop, 3, 16) }
@@ -552,6 +633,20 @@ describe "registered files and buffers" do
       loop.close
     end
 
+    it "batches waits without stalling a lone completion" do
+      loop = Xev::Loop.new(kind)
+      supported = loop.batch_wait(8, 2.milliseconds)
+      supported.should be_false unless kind.io_uring?
+      fired = 0
+      3.times { |i| loop.timer(Xev::Completion.new, (i + 1).milliseconds) { fired += 1; nil } }
+      start = Time.instant
+      loop.run
+      fired.should eq 3
+      (Time.instant - start).should be < 500.milliseconds
+      loop.batch_wait(1, Time::Span.zero).should eq supported
+      loop.close
+    end
+
     it "keeps running when another thread drives the loop" do
       loop = Xev::Loop.new(kind)
       fired = 0
@@ -594,6 +689,61 @@ describe Xev::UringSetup do
       runner = Xev::Runner.new(:io_uring, setup: :defer_taskrun)
       runner.timer(1.millisecond).trigger.should eq Xev::TimerTrigger::Expiration
       runner.close
+    end
+  end
+end
+
+describe "interval timers" do
+  each_backend do |kind|
+    it "fires every period until the callback stops it" do
+      loop = Xev::Loop.new(kind)
+      ticks = [] of Time::Span
+      start = loop.now
+      loop.interval(Xev::Completion.new, 5.milliseconds) do |l, _, r|
+        r.ok?.should be_true
+        ticks << l.now - start
+        ticks.size < 4 ? Xev::Action::Rearm : nil
+      end
+      loop.run
+      ticks.size.should eq 4
+      ticks.last.should be >= 20.milliseconds
+      ticks.last.should be < 200.milliseconds
+      loop.close
+    end
+
+    it "skips ticks a busy callback missed" do
+      loop = Xev::Loop.new(kind)
+      ticks = 0
+      start = loop.now
+      loop.interval(Xev::Completion.new, 2.milliseconds) do |l, _, _|
+        ticks += 1
+        if ticks == 1
+          Thread.sleep(11.milliseconds)
+          l.update_now
+        end
+        ticks < 2 ? Xev::Action::Rearm : nil
+      end
+      loop.run
+      (loop.now - start).should be >= 12.milliseconds
+      ticks.should eq 2
+      loop.close
+    end
+
+    it "stops on cancel" do
+      loop = Xev::Loop.new(kind)
+      c = Xev::Completion.new
+      result = nil
+      loop.interval(c, 1.second) { |_, _, r| result = r; r.canceled? ? nil : Xev::Action::Rearm }
+      loop.cancel(c, Xev::Completion.new) { nil }
+      loop.run
+      result.not_nil!.canceled?.should be_true
+      loop.close
+    end
+
+    it "rejects a period that is not positive" do
+      loop = Xev::Loop.new(kind)
+      expect_raises(ArgumentError) { loop.interval(Xev::Completion.new, Time::Span.zero) { nil } }
+      loop.close
     end
   end
 end

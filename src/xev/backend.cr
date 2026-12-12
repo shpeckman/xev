@@ -45,7 +45,7 @@ module Xev
 
     # Registers the provided buffer ring *ring* with the kernel. Returns
     # `false` when the backend picks buffers in user space instead.
-    def register_buffer_ring(ring : BufferRing) : Bool
+    def register_buffer_ring(ring : BufferRing, incremental : Bool) : Bool
       false
     end
 
@@ -69,6 +69,12 @@ module Xev
     end
 
     def unregister_buffers : Nil
+    end
+
+    # Sets the batch wait; see `Loop#batch_wait`. Returns `false` when
+    # unsupported.
+    def batch_wait(count : Int32, wait : Time::Span) : Bool
+      false
     end
 
     # Sets NAPI busy polling; see `Loop#busy_poll`. Returns `false` when

@@ -1,7 +1,8 @@
 # :nodoc:
 # libc and syscall bindings missing from Crystal's `LibC`.
 lib LibXev
-  SYS_PIDFD_OPEN = 434
+  SYS_PIDFD_OPEN =   434
+  MFD_CLOEXEC    = 1_u32
 
   MSG_DONTWAIT    =       0x40
   RWF_NOWAIT      =       0x08
@@ -245,4 +246,6 @@ lib LibXev
   fun if_nametoindex(ifname : LibC::Char*) : LibC::UInt
   fun pwrite(fd : LibC::Int, buf : Void*, n : LibC::SizeT, offset : LibC::OffT) : LibC::SSizeT
   fun waitid(idtype : LibC::Int, id : LibC::UInt, info : SiginfoChild*, options : LibC::Int) : LibC::Int
+
+  fun memfd_create(name : LibC::Char*, flags : LibC::UInt) : LibC::Int
 end

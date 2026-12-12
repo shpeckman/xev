@@ -50,9 +50,9 @@ Crystal's standard library has event loops of its own, io_uring included
   exits through a pidfd, `Signal` for signals as loop events, `Async` for
   cross-thread wake-ups, and `File` with ordered `WriteQueue` writes over any
   fd, ptys included.
-- **io_uring features.** Multishot `accept` and `recv`, `BufferRing`,
-  zero-copy `send` and `sendmsg`, `register_fd`, `register_buffers` and NAPI
-  busy polling.
+- **io_uring features.** Multishot `accept` and `recv`, `BufferRing` with
+  incremental and bundled receives, zero-copy `send` and `sendmsg`,
+  `register_fd`, `register_buffers`, NAPI busy polling and batched waits.
 - **Socket calls.** `recvmsg` and `sendmsg` with your own `Msghdr`, for
   several buffers and control messages such as `SCM_RIGHTS`; `splice` between
   any two fds and `tee` between pipes; `open` with openat2 `resolve:` limits; full Unix peer paths on `accept` and `recvmsg`.

@@ -11,8 +11,10 @@ lib LibUring
   IORING_OFF_CQ_RING =  0x8000000_i64
   IORING_OFF_SQES    = 0x10000000_i64
 
-  IORING_FEAT_SINGLE_MMAP =  1_u32
-  IORING_FEAT_FAST_POLL   = 32_u32
+  IORING_FEAT_SINGLE_MMAP     =  1_u32
+  IORING_FEAT_FAST_POLL       = 32_u32
+  IORING_FEAT_RECVSEND_BUNDLE = 1_u32 << 14
+  IORING_FEAT_MIN_TIMEOUT     = 1_u32 << 15
 
   IORING_SETUP_SQPOLL        = 2_u32
   IORING_SETUP_R_DISABLED    = 1_u32 << 6
@@ -27,6 +29,7 @@ lib LibUring
 
   IORING_ENTER_GETEVENTS       =  1_u32
   IORING_ENTER_SQ_WAKEUP       =  2_u32
+  IORING_ENTER_EXT_ARG         =  8_u32
   IORING_ENTER_REGISTERED_RING = 16_u32
 
   IORING_TIMEOUT_ABS = 1_u32
@@ -51,15 +54,18 @@ lib LibUring
   IOSQE_IO_LINK       =  4_u8
   IOSQE_BUFFER_SELECT = 32_u8
 
-  IORING_CQE_F_BUFFER     = 1_u32
-  IORING_CQE_F_MORE       = 2_u32
-  IORING_CQE_F_NOTIF      = 8_u32
-  IORING_CQE_BUFFER_SHIFT =    16
+  IORING_CQE_F_BUFFER     =  1_u32
+  IORING_CQE_F_MORE       =  2_u32
+  IORING_CQE_F_NOTIF      =  8_u32
+  IORING_CQE_F_BUF_MORE   = 16_u32
+  IORING_CQE_BUFFER_SHIFT =     16
 
-  IORING_POLL_ADD_MULTI   = 1_u32
-  IORING_ACCEPT_MULTISHOT = 1_u16
-  IORING_RECV_MULTISHOT   = 2_u16
-  IORING_FSYNC_DATASYNC   = 1_u32
+  IORING_POLL_ADD_MULTI   =  1_u32
+  IORING_ACCEPT_MULTISHOT =  1_u16
+  IORING_RECV_MULTISHOT   =  2_u16
+  IORING_RECVSEND_BUNDLE  = 16_u16
+  IOU_PBUF_RING_INC       =  2_u16
+  IORING_FSYNC_DATASYNC   =  1_u32
 
   OP_NOP             =  0_u8
   OP_READV           =  1_u8
@@ -188,6 +194,13 @@ lib LibUring
     resv : UInt16
     resv2 : UInt32[3]
     ops : ProbeOp[64]
+  end
+
+  struct GeteventsArg
+    sigmask : UInt64
+    sigmask_sz : UInt32
+    min_wait_usec : UInt32
+    ts : UInt64
   end
 
   struct RsrcUpdate
