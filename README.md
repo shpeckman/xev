@@ -19,6 +19,49 @@ On top of the loop, xev offers three ways to use it from fibers:
   library sockets, files, `sleep` and `select` use io_uring or epoll without
   code changes.
 
+## Compared with the standard library
+
+Crystal's standard library has event loops of its own, io_uring included
+(`-Devloop=io_uring`). As of Crystal 1.23, xev adds:
+
+- **A public loop.** `Xev::Loop` is a callback API with run modes (`:once`,
+  `:no_wait`), rearm, and prepare, check and idle hooks, to embed next to
+  other loops or C libraries. `Crystal::EventLoop` is internal and serves
+  fibers only.
+- **A shared I/O thread.** `Xev::Runner` runs a loop on its own thread, which
+  fibers of any execution context wait on. The standard library runs one loop
+  per scheduler.
+- **Futures.** `runner.async` and `Xev.async` return an `Xev::Future` with
+  `await(timeout)` and `cancel`. The standard library has `Channel` and
+  `WaitGroup`.
+- **Cancel and time out one operation.** `runner.cancel(fiber)`,
+  `Future#cancel`, `Loop#cancel` and `Loop#delete` stop a single operation,
+  and most operations take `timeout:`, `poll`, `splice` and `sendfile`
+  included. The standard library cancels by closing the fd and times out only
+  reads, writes and connects.
+- **File system calls, blocking work and DNS off the thread.** `stat`,
+  `fstat`, `fsync`, `rename`, `unlink` and `mkdir` run on io_uring or the
+  loop's thread pool; `work` runs a blocking task on the pool and DNS runs
+  `getaddrinfo` there. The standard library makes these calls on the
+  scheduler's thread, which blocks it.
+- **Watchers.** `Inotify` for file and directory changes, `Process` for child
+  exits through a pidfd, `Signal` for signals as loop events, `Async` for
+  cross-thread wake-ups, and `File` with ordered `WriteQueue` writes over any
+  fd, ptys included.
+- **io_uring features.** Multishot `accept` and `recv`, `BufferRing`,
+  zero-copy `send`, `register_fd` and `register_buffers`.
+- **Socket calls.** `recvmsg` and `sendmsg` with your own `Msghdr`, for
+  several buffers and control messages such as `SCM_RIGHTS`; `splice` between
+  any two fds; full Unix peer paths on `accept` and `recvmsg`.
+- **The backend at runtime.** `:auto` falls back to epoll where io_uring is
+  unavailable (seccomp, containers, old kernels), and `XEV_BACKEND` switches
+  backends without a rebuild; io_uring works from Linux 5.11. The standard
+  library picks its loop at compile time, needs Linux 5.19 (6.13
+  recommended) for io_uring and stops when io_uring setup fails.
+
+`-Devloop=xev` gives unchanged standard library code the runtime backend
+choice and the epoll fallback. The rest needs xev's own API.
+
 ## Installation
 
 Add the dependency to your `shard.yml`:
