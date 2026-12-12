@@ -68,6 +68,8 @@ streams and the standard library on the xev event loop.
 
 ## Guides
 
+The API reference is at <https://shpeckman.github.io/xev/>.
+
 - [The loop](guides/loop.rst): operations, callbacks, results, timeouts,
   timers, hooks and backends
 - [Watchers](guides/watchers.rst): TCP, UDP, Unix sockets, files, async,

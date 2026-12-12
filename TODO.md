@@ -45,6 +45,6 @@ Gaps between xev and a general-purpose event loop shard.
 - [x] Stream abstraction (`Xev::Stream`, `Xev::Listener`)
 - [x] HTTP layer (the standard library's, over `Xev::Listener` or
       `-Devloop=xev`)
-- [ ] Publish the API docs
+- [x] Publish the API docs
 - [x] More examples beyond the timer and the echo server
 - [x] Benchmark baseline: results checked in to `guides/benchmarks.rst`
