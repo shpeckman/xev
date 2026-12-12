@@ -36,10 +36,13 @@ queue; the thread that holds the event loop lock submits them, waits in the
 kernel and resumes the fibers whose operations finished.
 
 - Sockets and pipes try the system call first and wait in the loop only
-  when it would block.
-- Socket operations first try the system call and wait only when it would
-  block. On epoll, a socket stays registered from its first wait until it
-  is closed, as with the standard library.
+  when it would block. After a read that came back short, which means the
+  pipe or stream socket was drained, the next read waits in the loop
+  without trying first.
+- On epoll, a socket or pipe stays registered from its first wait until it
+  is closed, as with the standard library. A TCP read or write that
+  transfers less than asked marks the socket not ready until the next edge,
+  as Tokio does, so the following operation waits without a failed try.
 - On io_uring, file reads first try a read that returns at once when the
   data is in the page cache (``RWF_NOWAIT``), and writes one that returns at
   once when a pipe has room or the pages are cached; otherwise reads, writes and

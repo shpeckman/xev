@@ -106,6 +106,45 @@ require "http/client"
       writer.close
     end
 
+    it "reads a pipe that refills after a short read" do
+      reader, writer = IO.pipe
+      reader.read_buffering = false
+      writer.sync = true
+      spawn do
+        3.times do |i|
+          sleep 2.milliseconds
+          writer.write("chunk#{i}".to_slice)
+        end
+        writer.close
+      end
+      buffer = Bytes.new(64)
+      received = String.build do |io|
+        while (n = reader.read(buffer)) > 0
+          io.write(buffer[0, n])
+        end
+      end
+      received.should eq "chunk0chunk1chunk2"
+      reader.close
+    end
+
+    it "reads every packet a packet-mode pipe holds" do
+      fds = uninitialized StaticArray(LibC::Int, 2)
+      o_direct = {% if flag?(:aarch64) || flag?(:arm) %} 0o200000 {% else %} 0o40000 {% end %}
+      LibC.pipe2(fds, o_direct | LibC::O_CLOEXEC | LibC::O_NONBLOCK).should eq 0
+      reader = IO::FileDescriptor.new(fds[0])
+      writer = IO::FileDescriptor.new(fds[1])
+      reader.read_buffering = false
+      writer.sync = true
+      buffer = Bytes.new(64)
+      writer.write("first".to_slice)
+      writer.write("second".to_slice)
+      writer.write("third".to_slice)
+      {"first", "second", "third"}.each do |packet|
+        String.new(buffer[0, reader.read(buffer)]).should eq packet
+      end
+      reader.close
+      writer.close
+    end
     it "times out a read" do
       reader, writer = IO.pipe
       reader.read_timeout = 10.milliseconds
@@ -123,6 +162,51 @@ require "http/client"
       socket.puts "echo"
       socket.gets.should eq "ECHO"
       socket.close
+      server.close
+    end
+
+    it "streams TCP in pieces and in bulk" do
+      server = TCPServer.new("127.0.0.1", 0)
+      payload = Bytes.new(4 * 1024 * 1024) { |i| i.to_u8! }
+      spawn do
+        server.accept? do |client|
+          client.sync = true
+          {"ab", "cd", "e\n"}.each do |piece|
+            client.write(piece.to_slice)
+            sleep 2.milliseconds
+          end
+          client.write(payload)
+        end
+      end
+      socket = TCPSocket.new("127.0.0.1", server.local_address.port)
+      socket.gets.should eq "abcde"
+      received = Bytes.new(payload.size)
+      socket.read_fully(received)
+      received.should eq payload
+      socket.read(Bytes.new(1)).should eq 0
+      socket.close
+      server.close
+    end
+
+    it "reads the end of a TCP stream whose last data came with the hangup" do
+      server = TCPServer.new("127.0.0.1", 0)
+      client = TCPSocket.new("127.0.0.1", server.local_address.port)
+      peer = server.accept
+      client.read_buffering = false
+      reads = Channel({Int32, Int32}).new
+      spawn do
+        buffer = Bytes.new(64)
+        first = client.read(buffer)
+        reads.send({first, client.read(buffer)})
+      end
+      sleep 10.milliseconds
+      peer.write("abc".to_slice)
+      peer.close
+      select
+      when result = reads.receive then result.should eq({3, 0})
+      when timeout(2.seconds)     then fail "the read after the hangup never returned"
+      end
+      client.close
       server.close
     end
 

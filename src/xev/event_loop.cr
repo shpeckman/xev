@@ -24,6 +24,15 @@
     # :nodoc:
     property? __xev_nowait_write = true
 
+    # Whether the last read of this pipe came back short, so the next one
+    # waits in the event loop without trying first.
+    # :nodoc:
+    property? __xev_drained = false
+
+    # Whether the fd is a pipe: `nil` until a short read asks.
+    # :nodoc:
+    property __xev_pipe : Bool? = nil
+
     # :nodoc:
     def __xev_wait(&)
       @__xev_waiters.add(1, :sequentially_consistent)
@@ -43,6 +52,11 @@
   module Crystal::System::Socket
     # Fibers waiting in `Xev::EventLoop` on this fd; closing cancels them.
     @__xev_waiters = Atomic(Int32).new(0)
+
+    # Whether the last read of this stream socket came back short, so the
+    # next one waits in the event loop without trying first.
+    # :nodoc:
+    property? __xev_drained = false
 
     # :nodoc:
     def __xev_wait(&)
@@ -376,14 +390,16 @@
 
       def read(file_descriptor : Crystal::System::FileDescriptor, slice : Bytes) : Int32
         fd = file_descriptor.fd
-        if @uring
+        if file_descriptor.__xev_drained?
+          # Nothing was left: trying first would only fail.
+        elsif @uring
           if n = read_nowait(file_descriptor, slice, -1_i64)
-            return n
+            return note_read(file_descriptor, slice, n)
           end
         else
           loop do
             ret = LibC.read(fd, slice, slice.size)
-            return ret.to_i32 if ret >= 0
+            return note_read(file_descriptor, slice, ret.to_i32) if ret >= 0
             errno = Errno.value
             break if errno.eagain?
             read_error(file_descriptor, errno) unless errno.eintr?
@@ -392,7 +408,7 @@
         res = await_io(file_descriptor, fd, file_descriptor.@read_timeout) do |c, cb|
           c.prepare(Op::Read, cb, fd, slice)
         end
-        res >= 0 ? res : read_error(file_descriptor, Errno.new(-res))
+        res >= 0 ? note_read(file_descriptor, slice, res) : read_error(file_descriptor, Errno.new(-res))
       end
 
       def pread(file_descriptor : Crystal::System::FileDescriptor, slice : Bytes, offset : Int64) : Int32
@@ -457,6 +473,8 @@
         FdGeneration.bump(file_descriptor.fd)
         file_descriptor.__xev_nowait = true
         file_descriptor.__xev_nowait_write = true
+        file_descriptor.__xev_drained = false
+        file_descriptor.__xev_pipe = nil
         cancel_waiters(file_descriptor)
       end
 
@@ -474,6 +492,31 @@
         # Before the number can be reused; see `Loop#keep_registrations`.
         FdGeneration.bump(file_descriptor.fd)
         file_descriptor.file_descriptor_close
+      end
+
+      # Returns *n*, noting whether a read of *n* bytes into *slice* drained
+      # pipe *file_descriptor*. After a short read the next one skips the
+      # nonblocking try, which would most likely fail. A wrong guess, such
+      # as a packet-mode pipe with packets left, only costs the trip to the
+      # event loop, which tries before it waits for readiness. Files and
+      # terminals keep trying: a short read says little there.
+      private def note_read(file_descriptor : Crystal::System::FileDescriptor, slice : Bytes, n : Int32) : Int32
+        file_descriptor.__xev_drained = 0 < n < slice.size && pipe?(file_descriptor)
+        n
+      end
+
+      # Same for a stream socket; a datagram's size says nothing.
+      private def note_read(socket : ::Socket, slice : Bytes, n : Int32) : Int32
+        socket.__xev_drained = 0 < n < slice.size && socket.type.stream?
+        n
+      end
+
+      private def pipe?(file_descriptor : Crystal::System::FileDescriptor) : Bool
+        pipe = file_descriptor.__xev_pipe
+        return pipe unless pipe.nil?
+        stat = uninitialized LibC::Stat
+        pipe = LibC.fstat(file_descriptor.fd, pointerof(stat)) == 0 && stat.st_mode & LibC::S_IFMT == LibC::S_IFIFO
+        file_descriptor.__xev_pipe = pipe
       end
 
       # Reads what is at hand without blocking the thread (`RWF_NOWAIT`):
@@ -535,9 +578,9 @@
 
       def read(socket : ::Socket, slice : Bytes) : Int32
         fd = socket.fd
-        loop do
+        until socket.__xev_drained?
           ret = LibC.recv(fd, slice, slice.size, LibXev::MSG_DONTWAIT)
-          return ret.to_i32 if ret >= 0
+          return note_read(socket, slice, ret.to_i32) if ret >= 0
           errno = Errno.value
           break if errno.eagain?
           raise IO::Error.from_os_error("read", errno, target: socket) unless errno.eintr?
@@ -545,7 +588,7 @@
         res = await_io(socket, fd, socket.@read_timeout) do |c, cb|
           c.prepare(Op::Recv, cb, fd, slice)
         end
-        return res if res >= 0
+        return note_read(socket, slice, res) if res >= 0
         errno = Errno.new(-res)
         raise IO::TimeoutError.new("Read timed out") if errno.etimedout?
         raise IO::Error.new("Closed stream") if errno.ecanceled?

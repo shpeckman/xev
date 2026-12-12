@@ -15,6 +15,9 @@ lib LibXev
   CLD_KILLED      =          2
   CLD_DUMPED      =          3
   SO_ERROR        =          4
+  SO_TYPE         =          3
+  SO_DOMAIN       =         39
+  MSG_PEEK        =          2
 
   SYS_OPENAT    = 257
   SYS_MKDIRAT   = 258

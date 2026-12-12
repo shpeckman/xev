@@ -57,6 +57,12 @@ module Xev
       # tries first. Only set while the matching queue is empty.
       property? readable = false
       property? writable = false
+      # A TCP socket: a short read or write leaves it drained or full, so
+      # the next operation waits for readiness without trying.
+      property? stream = false
+      # The peer hung up or the fd failed: no edge will follow, so the next
+      # operation always tries (Tokio keeps its read-closed bit the same way).
+      property? hung_up = false
     end
 
     @persistent = false
@@ -231,7 +237,7 @@ module Xev
         # The fd was closed since it was registered: start over.
         strand(loop, w.readers)
         strand(loop, w.writers)
-        w.registered = w.unwatchable = w.readable = w.writable = false
+        w.registered = w.unwatchable = w.readable = w.writable = w.hung_up = false
         w.generation = generation
       end
       return false if w.unwatchable? || !(w.registered? || watch(w, fd))
@@ -241,7 +247,9 @@ module Xev
       if reading ? w.readable? : w.writable?
         res = perform_watched(c)
         unless res == -Errno::EAGAIN.value
-          # Stays set: the fd may still be ready for the next operation.
+          # Stays set, as the fd may still be ready for the next operation,
+          # unless the operation drained it.
+          (reading ? (w.readable = false) : (w.writable = false)) if exhausted?(w, c, res)
           loop.complete(c, res)
           return true
         end
@@ -268,6 +276,7 @@ module Xev
       ev.data.u64 = (w.generation.to_u64 << 32) | (fd.to_u64 << 1) | 1_u64
       if LibC.epoll_ctl(@fd, LibC::EPOLL_CTL_ADD, fd, pointerof(ev)) == 0
         w.registered = true
+        w.stream = tcp?(fd)
         return true
       end
       # EPERM: a regular file. EEXIST: an operation registered it on its own.
@@ -279,6 +288,7 @@ module Xev
     # Runs the operations waiting on *w* that its new readiness *events*
     # allow.
     private def serve(loop : Loop, w : Watch, events : UInt32) : Nil
+      w.hung_up = true if events & (LibC::EPOLLRDHUP | LibC::EPOLLHUP | LibC::EPOLLERR) != 0
       if events & (LibC::EPOLLIN | LibC::EPOLLRDHUP | LibC::EPOLLHUP | LibC::EPOLLERR) != 0
         serve(loop, w, w.readers) { w.readable = true }
       end
@@ -287,18 +297,54 @@ module Xev
       end
     end
 
-    # Runs the operations of *queue* in order until one would block; yields
-    # when none is left, as the fd may still be ready. A rearmed operation
-    # is resubmitted, so it runs again next tick at the earliest.
+    # Runs the operations of *queue* in order until one would block or
+    # drains the fd; yields when none is left, as the fd may still be ready.
+    # A rearmed operation is resubmitted, so it runs again next tick at the
+    # earliest.
     private def serve(loop : Loop, w : Watch, queue : Deque(Completion), &) : Nil
       while c = queue.first?
         res = perform_watched(c)
         return if res == -Errno::EAGAIN.value
         queue.shift
         c.watched = false
+        exhausted = exhausted?(w, c, res)
         loop.complete(c, res)
+        # Data arriving after the read raises a new edge.
+        return if exhausted
       end
       yield
+    end
+
+    # Whether *c*, which returned *res*, drained the readable data or the
+    # writable space of stream fd *w*: a short transfer, as Tokio treats it.
+    # A peek leaves the data in place.
+    private def exhausted?(w : Watch, c : Completion, res : Int32) : Bool
+      return false unless w.stream? && !w.hung_up? && 0 < res < c.buffer.size
+      case c.op
+      when .read?, .write?, .send? then true
+      when .recv?                  then c.flags & LibXev::MSG_PEEK == 0
+      else                              false
+      end
+    end
+
+    # Whether *fd* is a TCP socket, where a short transfer means no more
+    # data or space was at hand. Not a pipe: a writer can switch it to
+    # packet mode (`O_DIRECT`), whose reads stop at each packet (Tokio
+    # #7051). Nor a Unix stream socket, whose reads stop where the sender's
+    # credentials or passed fds change.
+    private def tcp?(fd : Int32) : Bool
+      stat = uninitialized LibC::Stat
+      LibC.fstat(fd, pointerof(stat)) == 0 &&
+        stat.st_mode & LibC::S_IFMT == LibC::S_IFSOCK &&
+        socket_option(fd, LibXev::SO_TYPE) == LibC::SOCK_STREAM &&
+        socket_option(fd, LibXev::SO_DOMAIN).in?(LibC::AF_INET, LibC::AF_INET6)
+    end
+
+    # Returns the integer socket option *name* of *fd*, or `-1`.
+    private def socket_option(fd : Int32, name : Int32) : Int32
+      value = 0
+      size = LibC::SocklenT.new(sizeof(Int32))
+      LibC.getsockopt(fd, LibC::SOL_SOCKET, name, pointerof(value), pointerof(size)) == 0 ? value : -1
     end
 
     private def perform_watched(c : Completion) : Int32

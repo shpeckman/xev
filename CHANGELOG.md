@@ -29,6 +29,13 @@ All notable changes to this project are documented here. The format follows
 - With `-Devloop=xev` on io_uring, writes first try one that completes at
   once (`RWF_NOWAIT`) and go through the ring only when it would block.
 - A `Completion` takes 232 bytes, up from 216.
+- With `-Devloop=xev`, a read that comes back short from a pipe or stream
+  socket makes the next one wait in the loop instead of first trying a read
+  that would fail, and on epoll a short TCP read or write marks the socket
+  not ready, as Tokio does. Pipe round trips through standard library `IO`
+  got 18% (epoll) to 25% (io_uring) faster and TCP 8–16%; xev now matches
+  or beats Crystal's own event loop on TCP and comes within 2% on pipes
+  with io_uring.
 
 - `Runner` operations, `Stream` reads and writes and `Listener` accepts no
   longer allocate; they took 32 bytes per call. `Runner#resolve` and the
