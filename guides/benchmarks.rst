@@ -13,7 +13,7 @@ them all.
    crystal run --release bench/async.cr -- auto 4 1000000
    crystal run --release bench/ping_udp.cr -- auto 500000
    crystal run --release bench/udp_pummel.cr -- auto 1000000
-   crystal run --release bench/runner.cr -- auto 200000 8
+   crystal run --release bench/runner.cr -- auto 200000 8 0
 
 ``async_pummel`` and ``async`` also take a thread count before the count.
 ``million_timers`` spreads its deadlines over *count* / 1000 milliseconds, as
@@ -25,7 +25,9 @@ shows how late the last timer fired.
 *fibers* fibers at once, and prints the runner's overhead per operation.
 Awaiting alone costs about one cross-thread round trip (several
 microseconds); concurrent fibers share the wakeups, which brings the overhead
-down to around a microsecond on io_uring.
+down to well under a microsecond on io_uring. The last argument is the
+runner's *spin* in microseconds: spinning saves the runner thread's wakeup,
+which helps a fiber awaiting alone and costs some throughput with many.
 
 Baseline
 --------
@@ -45,9 +47,11 @@ Benchmark                          io_uring         epoll
 ``async`` (4 threads)              234,566/s        222,758/s
 ``ping_udp`` round trips           322,663/s        166,865/s
 ``udp_pummel`` frames              333,414/s        282,183/s
-``runner`` bare loop               461 ns/op        362 ns/op
-``runner`` awaited alone           4,367 ns/op      5,162 ns/op
-``runner`` from 8 fibers           703 ns/op        2,288 ns/op
+``runner`` bare loop               461 ns/op        355 ns/op
+``runner`` awaited alone           4,120 ns/op      4,837 ns/op
+``runner`` from 8 fibers           606 ns/op        2,127 ns/op
+``runner`` alone, 5 µs spin        1,167 ns/op      2,014 ns/op
+``runner`` 8 fibers, 5 µs spin     813 ns/op        2,096 ns/op
 =================================  ===============  ===============
 
 ``million_timers`` is bound by its schedule (one second for a million

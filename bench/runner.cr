@@ -9,6 +9,7 @@ require "../src/xev"
 kind = Xev::BackendKind.parse(ARGV[0]? || "auto")
 ops = (ARGV[1]? || "200000").to_i
 fibers = (ARGV[2]? || "8").to_i
+spin = (ARGV[3]? || "0").to_i.microseconds
 
 reader, writer = IO.pipe
 fd = writer.fd
@@ -31,7 +32,7 @@ base = report("loop", ops, Time.instant - start)
 backend = loop.backend
 loop.close
 
-runner = Xev::Runner.new(kind)
+runner = Xev::Runner.new(kind, spin: spin)
 start = Time.instant
 ops.times { runner.poll(fd, :out) }
 single = report("runner x1", ops, Time.instant - start)

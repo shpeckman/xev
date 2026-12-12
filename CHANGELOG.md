@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Runner.new(spin:)` makes the runner's thread busy-wait briefly for the
+  next operation instead of sleeping, cutting a lone fiber's overhead per
+  operation from about 4 µs to about 1 µs on io_uring.
+- `bench/runner.cr` takes the spin in microseconds as a fourth argument.
+
 ### Changed
 
 - `Runner` operations reuse their completion, channel and callback, cutting

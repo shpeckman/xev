@@ -33,6 +33,17 @@ as on a loop.
 watcher and returns what its callback would yield, raising ``Xev::Error`` on
 failure.
 
+Latency
+-------
+
+Each operation crosses to the runner's thread and back, so a fiber awaiting
+operations one after another pays two thread wakeups per call. With
+``Runner.new(spin: 5.microseconds)`` the runner's thread busy-waits that long
+for the next operation after one finishes, instead of sleeping in the
+kernel: on io_uring a lone fiber's overhead drops from about 4 µs to about
+1 µs per operation. Spinning burns CPU on the runner's thread and lowers
+throughput when many fibers share the runner, so it is off by default.
+
 Cancellation and shutdown
 -------------------------
 
