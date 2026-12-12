@@ -324,11 +324,14 @@ describe "watchers" do
       read.should be_nil
       queue = Xev::WriteQueue.new
       order = [] of Int32
+      second = Xev::Completion.new
+      last = nil
       parent.queue_write(loop, queue, Xev::Completion.new, "hello, ".to_slice) { |_, _, r| r.value; order << 1; nil }
-      parent.queue_write(loop, queue, Xev::Completion.new, "world!\n".to_slice) { |_, _, r| r.value; order << 2; nil }
+      parent.queue_write(loop, queue, second, "world!\n".to_slice) { |_, c, r| r.value; order << 2; last = c; nil }
       loop.run
       read.should eq "hello, world!\n"
       order.should eq [1, 2]
+      last.should be second
       LibC.close(parent.fd)
       LibC.close(child.fd)
       loop.close

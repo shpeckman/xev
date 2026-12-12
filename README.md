@@ -93,7 +93,8 @@ The API reference is at <https://shpeckman.github.io/xev/>.
   the completion stays active and `run(:until_done)` never returns. Cancel
   pending operations before closing their fd.
 - Only Linux is supported. libxev's kqueue, IOCP and WASI backends and its C
-  API are not ported.
+  API are not ported. Its generic `Stream` (ptys and other fds) is
+  `Xev::File`.
 
 ## License
 

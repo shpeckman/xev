@@ -56,6 +56,9 @@ Overview
      Xev::Action::Rearm
    end
 
+``Xev::File`` also serves any other pollable fd, such as a pty: it covers
+libxev's generic ``Stream``.
+
 See ``examples/`` for a timer and a TCP echo server.
 
 Socket options
