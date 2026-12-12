@@ -47,5 +47,4 @@ Gaps between xev and a general-purpose event loop shard.
       `-Devloop=xev`)
 - [ ] Publish the API docs
 - [x] More examples beyond the timer and the echo server
-- [ ] Benchmark baseline: check in results, or track them in CI to catch
-      regressions
+- [x] Benchmark baseline: results checked in to `guides/benchmarks.rst`
