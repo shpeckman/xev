@@ -3,7 +3,7 @@ require "./spec_helper"
 module Xev
   # Builds timer completions for `TimerHeap` specs; `Completion#deadline=`
   # is protected to the namespace.
-  class HeapSpec
+  module HeapSpec
     def self.timer(value : Int64) : Completion
       c = Completion.new
       c.deadline = LibUring::KernelTimespec.new(tv_sec: value, tv_nsec: 0)
