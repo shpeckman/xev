@@ -83,6 +83,38 @@ module Xev
       new(runner, unix.fd, path: path)
     end
 
+    # Returns listeners for the listening sockets the service manager passed
+    # to this process (systemd socket activation, `LISTEN_FDS`), in the
+    # order of the unit's `Listen…=` lines; empty when the process was not
+    # socket-activated.
+    #
+    # The descriptors become close-on-exec and the `LISTEN_*` variables are
+    # removed from `ENV`, so child processes do not take them over. Passed
+    # descriptors that are not listening stream sockets stay open and are
+    # left out.
+    def self.activated(runner : Runner) : Array(self)
+      listeners = [] of self
+      count = ENV["LISTEN_FDS"]?.try(&.to_i?)
+      pid = ENV["LISTEN_PID"]?.try(&.to_i64?)
+      {"LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES"}.each { |name| ENV.delete(name) }
+      return listeners unless count && pid == ::Process.pid
+      count.times do |i|
+        fd = SD_LISTEN_FDS_START + i
+        LibC.fcntl(fd, LibC::F_SETFD, LibC::FD_CLOEXEC)
+        listeners << new(runner, fd) if listening?(fd)
+      end
+      listeners
+    end
+
+    # The first descriptor the service manager passes (`SD_LISTEN_FDS_START`).
+    private SD_LISTEN_FDS_START = 3
+
+    private def self.listening?(fd : Int32) : Bool
+      value = 0
+      size = LibC::SocklenT.new(sizeof(Int32))
+      LibC.getsockopt(fd, LibC::SOL_SOCKET, LibXev::SO_ACCEPTCONN, pointerof(value), pointerof(size)) == 0 && value != 0
+    end
+
     # Wraps the listening socket *fd*. Unless *close_fd* is `false`,
     # `#close` closes it; then it also removes *path* if given.
     def initialize(@runner : Runner, @fd : Int32, *, @close_fd : Bool = true, @path : String? = nil)

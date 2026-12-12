@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-12
+
+### Added
+
+- `Runner#scope` runs a block with a `Runner::Scope` whose `#async` starts
+  child fibers. It returns once every child finished; the first exception
+  cancels the runner operations of the block and of the other children,
+  later ones included, and `#scope` raises it. `timeout:` bounds them all
+  like `Runner#deadline`, and `Scope#cancel` stops them without raising.
+- `Stream.connect(runner, host, port)` connects with Happy Eyeballs
+  (RFC 8305): it alternates IPv6 and IPv4 addresses, starts the next
+  attempt 250 ms after the previous one or as soon as it fails, keeps the
+  first connection and cancels the others. It used to try the addresses
+  one at a time, each up to `connect_timeout`.
+- `Stream#send_fd` and `Stream#receive_fd` pass file descriptors over Unix
+  stream sockets (`SCM_RIGHTS`); received ones are close-on-exec.
+- `Listener.activated(runner)` returns listeners for the sockets systemd
+  socket activation passes (`LISTEN_FDS`).
+
 ## [1.7.2] - 2026-12-12
 
 ### Fixed
@@ -363,7 +382,8 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
-[Unreleased]: https://github.com/shpeckman/xev/compare/v1.7.2...HEAD
+[Unreleased]: https://github.com/shpeckman/xev/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/shpeckman/xev/compare/v1.7.2...v1.8.0
 [1.7.2]: https://github.com/shpeckman/xev/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/shpeckman/xev/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/shpeckman/xev/compare/v1.6.0...v1.7.0

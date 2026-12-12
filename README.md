@@ -34,7 +34,9 @@ Crystal's standard library has event loops of its own, io_uring included
   per scheduler.
 - **Futures.** `runner.async` and `Xev.async` return an `Xev::Future` with
   `await(timeout)` and `cancel`, combined with `Future.all`, `Future.any`
-  and `#then`. The standard library has `Channel` and `WaitGroup`.
+  and `#then`. `runner.scope { |s| s.async { … } }` waits for every child
+  fiber, and the first failure cancels the others' operations. The
+  standard library has `Channel` and `WaitGroup`, which cancel nothing.
 - **Cancel and time out one operation.** `runner.cancel(fiber)`,
   `Future#cancel`, `Loop#cancel` and `Loop#delete` stop a single operation,
   and most operations take `timeout:`, `poll`, `splice` and `sendfile`
@@ -43,6 +45,12 @@ Crystal's standard library has event loops of its own, io_uring included
   out only reads, writes and connects.
 - **Files to sockets without copying.** `Stream#send_file(file, offset, size)`
   sends a file over a stream with sendfile(2).
+- **Happy Eyeballs.** `Stream.connect(runner, host, port)` races IPv6 and
+  IPv4 addresses (RFC 8305), so a broken address family costs 250 ms
+  instead of a connect timeout. `TCPSocket.new` tries addresses one by one.
+- **Passing sockets.** `Stream#send_fd` and `#receive_fd` hand file
+  descriptors to another process over a Unix socket, and
+  `Listener.activated` takes the sockets of systemd socket activation.
 - **File system calls, blocking work and DNS off the thread.** `stat`,
   `fstat`, `fsync`, `rename`, `unlink`, `mkdir`, `link`, `symlink`,
   `getxattr`, `setxattr`, `fadvise` and `sync_file_range` run on io_uring or

@@ -47,6 +47,106 @@ describe Xev::Runner do
       writer.close
     end
 
+    it "waits for every fiber of a scope" do
+      runner = Xev::Runner.new(kind)
+      finished = Atomic(Int32).new(0)
+      value = runner.scope do |s|
+        3.times { s.async { runner.timer(10.milliseconds); finished.add(1) } }
+        :done
+      end
+      value.should eq :done
+      finished.get.should eq 3
+      runner.close
+    end
+
+    it "cancels the other fibers of a scope when one fails and raises its error" do
+      runner = Xev::Runner.new(kind)
+      reader, writer = IO.pipe
+      buffer = Bytes.new(4)
+      results = Channel(Xev::Result).new(2)
+      started = Time.instant
+      expect_raises(Exception, "boom") do
+        runner.scope do |s|
+          s.async { results.send(runner.read(reader.fd, buffer)) }
+          s.async do
+            runner.timer(10.milliseconds)
+            raise "boom"
+          end
+          results.send(runner.read(reader.fd, buffer))
+        end
+      end
+      2.times { results.receive.canceled?.should be_true }
+      (Time.instant - started).should be < 1.second
+      spawn { runner.write(writer.fd, "ping".to_slice) }
+      runner.read(reader.fd, buffer).value.should eq 4
+      runner.close
+      reader.close
+      writer.close
+    end
+
+    it "cancels the fibers a scope starts after it failed" do
+      runner = Xev::Runner.new(kind)
+      reader, writer = IO.pipe
+      buffer = Bytes.new(4)
+      late = nil
+      expect_raises(Exception, "first") do
+        runner.scope do |s|
+          s.async { raise "first" }
+          runner.timer(10.milliseconds)
+          late = s.async { runner.read(reader.fd, buffer) }
+        end
+      end
+      late.not_nil!.await.canceled?.should be_true
+      runner.close
+      reader.close
+      writer.close
+    end
+
+    it "times out the operations of a scope" do
+      runner = Xev::Runner.new(kind)
+      reader, writer = IO.pipe
+      buffer = Bytes.new(4)
+      started = Time.instant
+      results = runner.scope(timeout: 30.milliseconds) do |s|
+        child = s.async { runner.read(reader.fd, buffer) }
+        {runner.read(reader.fd, buffer), child.await}
+      end
+      results.map(&.timed_out?).should eq({true, true})
+      (Time.instant - started).should be < 1.second
+      runner.close
+      reader.close
+      writer.close
+    end
+
+    it "cancels a scope without raising" do
+      runner = Xev::Runner.new(kind)
+      reader, writer = IO.pipe
+      buffer = Bytes.new(4)
+      result = runner.scope do |s|
+        child = s.async do
+          r = runner.read(reader.fd, buffer)
+          raise "ignored" unless r.ok?
+          r
+        end
+        runner.timer(10.milliseconds)
+        s.cancel
+        s.canceled?.should be_true
+        expect_raises(Exception, "ignored") { child.await }
+        runner.read(reader.fd, buffer)
+      end
+      result.canceled?.should be_true
+      runner.close
+      reader.close
+      writer.close
+    end
+
+    it "refuses new fibers once a scope returned" do
+      runner = Xev::Runner.new(kind)
+      scope = runner.scope { |s| s }
+      expect_raises(RuntimeError, "Scope is finished") { scope.async { nil } }
+      runner.close
+    end
+
     it "times out a stream read inside a deadline" do
       runner = Xev::Runner.new(kind)
       reader, writer = IO.pipe

@@ -65,6 +65,27 @@ affected; a nested deadline never outlasts the outer one.
      stream.puts handle(request)
    end
 
+Scopes
+------
+
+``#scope { |s| … }`` waits for every fiber the block starts with
+``s.async``, which returns a future as ``runner.async`` does. The first
+exception from the block or a child cancels the runner operations of all of
+them, later ones included, and ``#scope`` raises it once the children
+finished; ``timeout:`` times them out like ``#deadline``. ``s.cancel`` stops
+them without raising.
+
+.. code-block:: crystal
+
+   page = runner.scope(timeout: 2.seconds) do |s|
+     user = s.async { fetch_user(stream_a) }
+     posts = s.async { fetch_posts(stream_b) }
+     render(user.await, posts.await)
+   end
+
+Only operations on the runner are canceled: a child blocked in a ``Channel``
+or ``sleep`` keeps the scope waiting until it returns.
+
 Futures
 -------
 
@@ -139,7 +160,10 @@ runner on the same port, so the kernel spreads connections over them:
    Xev::Listener.tcp(pool, "0.0.0.0", 8080).each { |l| server.bind(l) }
    server.listen
 
-``Stream.connect`` takes a host and port or a ``Socket::Address``,
+``Stream.connect`` takes a host and port or a ``Socket::Address``; with a
+host it races the addresses with Happy Eyeballs (RFC 8305), starting the next
+250 ms after the previous one or once it fails, and keeps the first that
+connects;
 ``Stream.unix`` a socket path and ``Stream.open`` a file path and
 ``File.open`` mode; ``Stream.new`` wraps any fd. ``read_timeout`` and
 ``write_timeout`` raise ``IO::TimeoutError``. ``Stream#send_file(file, offset,
@@ -155,3 +179,22 @@ the operation go to the runner's thread and back. Regular files always go
 through the runner. A TCP ping-pong reaches about 95k round trips/s,
 against 129k with the standard library's sockets; for throughput, use the
 xev event loop (see `the event loop guide <event_loop.rst>`_).
+
+Passing descriptors
+-------------------
+
+``Stream#send_fd`` sends an fd, an ``IO::FileDescriptor``, a socket, a stream
+or a listener to the peer of a Unix stream socket, which takes it with
+``#receive_fd``, for example to hand a listening socket to a new process
+during a restart. Each descriptor travels with one data byte, so turn off
+``read_buffering`` on the receiving stream when it also reads data.
+
+``Listener.activated(runner)`` returns listeners for the sockets systemd socket
+activation passes to the process, in the order of the unit's ``Listen…=``
+lines, and an empty array otherwise:
+
+.. code-block:: crystal
+
+   listeners = Xev::Listener.activated(runner)
+   listeners = [Xev::Listener.tcp(runner, "0.0.0.0", 8080)] if listeners.empty?
+   listeners.each { |l| server.bind(l) }

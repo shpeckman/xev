@@ -34,8 +34,8 @@ module Xev
     @idle = [] of Request
     # Completions in flight by the fiber waiting on them; loop thread only.
     @inflight = {} of Fiber => Completion
-    # Innermost `#deadline` of each fiber inside one; loop thread only.
-    @deadlines = {} of Fiber => Deadline
+    # The deadlines and scopes fibers are inside; loop thread only.
+    @bounds : Bounds
     @closing = false
     @closed = false
     @spinner : Spinner? = nil
@@ -51,6 +51,7 @@ module Xev
     def initialize(backend : BackendKind = :auto, entries : Int32 = 256, thread_pool : ThreadPool = ThreadPool.default,
                    setup : UringSetup = UringSetup::None, spin : Time::Span = Time::Span.zero)
       @loop = Loop.new(backend, entries, thread_pool, setup)
+      @bounds = Bounds.new(@inflight)
       @async.wait(@loop, @wake) do |l, _, _|
         drain(l)
         Action::Rearm unless @closing
@@ -97,18 +98,92 @@ module Xev
     # end
     # ```
     def deadline(span : Time::Span, & : -> T) : T forall T
+      deadline(Time.instant + span) { yield }
+    end
+
+    # Runs the block with the calling fiber's operations ending at *at*.
+    private def deadline(at : Time::Instant, & : -> T) : T forall T
       fiber = Fiber.current
-      at = Time.instant + span
-      post { |l| push_deadline(l, fiber, at) }
+      cancellation = Cancellation.new
+      post do |l|
+        @bounds.arm(l, cancellation, at)
+        @bounds.push(fiber, cancellation)
+      end
       begin
         yield
       ensure
         begin
-          post { |l| pop_deadline(l, fiber) }
+          post do |l|
+            @bounds.pop(fiber)
+            @bounds.disarm(l, cancellation)
+          end
         rescue RuntimeError
           # The runner closed: its loop thread holds no deadline any more.
         end
       end
+    end
+
+    # Runs the block with a `Scope` and returns its value once every fiber
+    # the block started with `Scope#async` finished.
+    #
+    # The first exception the block or a child fiber raises cancels the
+    # runner operations of the block and of the other children, also those
+    # they start later: they receive a canceled `Result`, and `Stream`s raise
+    # `IO::Error`. `#scope` raises that exception once every child finished.
+    #
+    # With *timeout*, those operations end like those of `#deadline` once
+    # *timeout* passed.
+    #
+    # ```
+    # page = runner.scope(timeout: 2.seconds) do |s|
+    #   user = s.async { fetch_user(stream_a) }
+    #   posts = s.async { fetch_posts(stream_b) }
+    #   render(user.await, posts.await)
+    # end
+    # ```
+    #
+    # Cancellation reaches only operations on this runner: a child blocked
+    # in a `Channel`, `sleep` or another event loop keeps the scope open
+    # until it returns.
+    def scope(timeout : Time::Span? = nil, & : Scope -> T) : T forall T
+      scope = Scope.new(self, timeout)
+      value = begin
+        yield scope
+      rescue ex
+        scope.fail(ex)
+        scope.finish
+        raise ex
+      end
+      scope.finish
+      value
+    end
+
+    # Ends the operations of the fibers inside *cancellation* at *at*.
+    protected def schedule(cancellation : Cancellation, at : Time::Instant) : Nil
+      post { |l| @bounds.arm(l, cancellation, at) }
+    end
+
+    # Stops waiting for the time of *cancellation*.
+    protected def unschedule(cancellation : Cancellation) : Nil
+      post { |l| @bounds.disarm(l, cancellation) }
+    end
+
+    # Puts the calling fiber inside *cancellation*.
+    protected def enter(cancellation : Cancellation) : Nil
+      fiber = Fiber.current
+      post { |_| @bounds.push(fiber, cancellation) }
+    end
+
+    # Takes the calling fiber out of the innermost cancellation it entered.
+    protected def leave : Nil
+      fiber = Fiber.current
+      post { |_| @bounds.pop(fiber) }
+    end
+
+    # Cancels the operations of the fibers inside *cancellation*, now and
+    # later.
+    protected def cancel(cancellation : Cancellation) : Nil
+      post { |l| @bounds.stop(l, cancellation, Errno::ECANCELED) }
     end
 
     # Cancels every pending operation, whose fibers then receive a canceled
@@ -442,8 +517,8 @@ module Xev
         request.done.send(Result.new(Op::Noop, -Errno::ECANCELED.value))
         return
       end
-      if !@deadlines.empty? && @deadlines[request.fiber]?.try &.expired?
-        request.done.send(Result.new(Op::Noop, -Errno::ETIMEDOUT.value))
+      if errno = @bounds.stopped(request.fiber)
+        request.done.send(Result.new(Op::Noop, -errno.value))
         return
       end
       @inflight[request.fiber] = c
@@ -460,66 +535,10 @@ module Xev
       @spinner.try &.finished
       @inflight.delete(request.fiber) if @inflight[request.fiber]?.same?(c)
       request.group.try &.ops.delete(c)
-      if result.canceled? && !@deadlines.empty? && @deadlines[request.fiber]?.try &.expired?
-        result = Result.new(result.op, -Errno::ETIMEDOUT.value)
+      if result.canceled? && (errno = @bounds.stopped(request.fiber))
+        result = Result.new(result.op, -errno.value)
       end
       request.done.send(result)
-    end
-
-    # A `#deadline` of one fiber, inside *outer* if nested.
-    private class Deadline
-      getter outer : Deadline?
-      getter timer = Completion.new
-      property? expired = false
-
-      def initialize(@outer : Deadline?)
-      end
-    end
-
-    # Runs on the loop thread: makes *at* the deadline of *fiber*.
-    private def push_deadline(l : Loop, fiber : Fiber, at : Time::Instant) : Nil
-      outer = @deadlines[fiber]?
-      d = @deadlines[fiber] = Deadline.new(outer)
-      if outer && outer.expired?
-        d.expired = true
-        return
-      end
-      left = at - Time.instant
-      if left <= Time::Span.zero
-        d.expired = true
-        return
-      end
-      l.timer(d.timer, left) do |l, _, result|
-        expire(l, fiber, d) unless result.canceled?
-        nil
-      end
-    end
-
-    # Runs on the loop thread when the deadline *d* of *fiber* passed:
-    # cancels the operation *fiber* waits on, and those of inner deadlines
-    # follow.
-    private def expire(l : Loop, fiber : Fiber, d : Deadline) : Nil
-      d.expired = true
-      inner = @deadlines[fiber]?
-      while inner && !inner.same?(d)
-        inner.expired = true
-        inner = inner.outer
-      end
-      return unless @deadlines[fiber]?.try &.expired?
-      if (c = @inflight[fiber]?) && (c.state.active? || c.state.adding?)
-        l.cancel(c, Completion.new) { nil }
-      end
-    end
-
-    # Runs on the loop thread: ends the innermost deadline of *fiber*.
-    private def pop_deadline(l : Loop, fiber : Fiber) : Nil
-      return unless d = @deadlines[fiber]?
-      l.delete(d.timer) unless d.timer.state.dead?
-      if outer = d.outer
-        @deadlines[fiber] = outer
-      else
-        @deadlines.delete(fiber)
-      end
     end
 
     # Runs *block* on the loop thread.

@@ -82,19 +82,96 @@ module Xev
       self.sync = sync
     end
 
-    # Connects a TCP socket to *host* and *port*, trying each address *host*
-    # resolves to, and returns its stream. Raises `Socket::ConnectError`
-    # when no address accepts the connection within *connect_timeout*.
+    # Connects a TCP socket to *host* and *port* and returns its stream.
+    # Raises `Socket::ConnectError` when no address *host* resolves to
+    # accepts the connection, each within *connect_timeout*.
+    #
+    # The addresses are tried as in Happy Eyeballs (RFC 8305), alternating
+    # between IPv6 and IPv4: while one attempt has not connected after
+    # 250 milliseconds, or as soon as it fails, the next one starts. The
+    # first connection wins; the other attempts stop.
     def self.connect(runner : Runner, host : String, port : Int32, connect_timeout : Time::Span? = nil) : self
+      addresses = interleave(runner.resolve(host, port, type: :stream, protocol: :tcp))
+      case addresses.size
+      when 0 then raise ::Socket::ConnectError.new("No address found for #{host}:#{port}")
+      when 1 then connect(runner, addresses.first, connect_timeout)
+      else        race(runner, addresses, connect_timeout)
+      end
+    end
+
+    # How long a connection attempt runs alone before the next one starts
+    # (RFC 8305 "Connection Attempt Delay").
+    private ATTEMPT_DELAY = 250.milliseconds
+
+    # Orders *infos* to alternate between address families, starting with
+    # the family of the first (RFC 8305, section 4).
+    private def self.interleave(infos : Array(::Socket::Addrinfo)) : Array(::Socket::IPAddress)
+      addresses = infos.map(&.ip_address)
+      return addresses if addresses.size < 2
+      first, second = addresses.partition(&.family.==(addresses.first.family))
+      ordered = Array(::Socket::IPAddress).new(addresses.size)
+      Math.max(first.size, second.size).times do |i|
+        first[i]?.try { |address| ordered << address }
+        second[i]?.try { |address| ordered << address }
+      end
+      ordered
+    end
+
+    # Starts connection attempts to *addresses* one after another, each
+    # after `ATTEMPT_DELAY` or once the one before failed, and returns the
+    # first that connects; raises the last error when all of them fail.
+    private def self.race(runner : Runner, addresses : Array(::Socket::IPAddress), connect_timeout : Time::Span?) : self
+      outcomes = Channel(self | Exception).new(addresses.size)
+      won = Atomic(Bool).new(false)
+      winner = nil
       error = nil
-      runner.resolve(host, port, type: :stream, protocol: :tcp).each do |info|
-        begin
-          return connect(runner, info.ip_address, connect_timeout)
-        rescue ex : ::Socket::ConnectError | IO::TimeoutError
-          error = ex
+      runner.scope do |scope|
+        started = 0
+        running = 0
+        loop do
+          if started < addresses.size
+            address = addresses[started]
+            started += 1
+            running += 1
+            scope.async { attempt(runner, address, connect_timeout, won, outcomes) }
+          end
+          break if running == 0
+          outcome = if started < addresses.size
+                      select
+                      when o = outcomes.receive
+                        o
+                      when timeout(ATTEMPT_DELAY)
+                        next
+                      end
+                    else
+                      outcomes.receive
+                    end
+          running -= 1
+          case outcome
+          in Stream
+            winner = outcome
+            scope.cancel
+            break
+          in Exception
+            error = outcome
+          end
         end
       end
-      raise error || ::Socket::ConnectError.new("No address found for #{host}:#{port}")
+      winner || raise error || ::Socket::ConnectError.new("Connect failed")
+    end
+
+    # Connects to *address* and sends the stream to *outcomes* if it is the
+    # first to connect, or closes it; sends the exception when it fails.
+    private def self.attempt(runner : Runner, address : ::Socket::IPAddress, connect_timeout : Time::Span?,
+                             won : Atomic(Bool), outcomes : Channel(self | Exception)) : Nil
+      stream = connect(runner, address, connect_timeout)
+      if won.swap(true, :acquire_release)
+        stream.close
+      else
+        outcomes.send(stream)
+      end
+    rescue ex
+      outcomes.send(ex)
     end
 
     # Connects a socket to *address* and returns its stream. Raises
@@ -237,6 +314,74 @@ module Xev
         left -= result.raw
       end
       sent
+    end
+
+    # Sends file descriptor *fd* to the peer of this Unix stream socket,
+    # along with one byte of data; the peer takes it with `#receive_fd`.
+    # The descriptor stays open here as well: close it when this process no
+    # longer needs it.
+    #
+    # Data written to the stream before is flushed first. Raises
+    # `IO::TimeoutError` after `#write_timeout` and `IO::Error` when the
+    # send fails.
+    #
+    # ```
+    # # Hands a listening socket to another process, as for a restart that
+    # # keeps accepting connections.
+    # control.send_fd(listener)
+    # # The other process:
+    # listener = Xev::Listener.new(runner, control.receive_fd)
+    # ```
+    def send_fd(fd : Int32) : Nil
+      check_open
+      flush
+      control = StaticArray(UInt64, 3).new(0_u64) # CMSG_SPACE(sizeof(Int32))
+      header = control.to_unsafe.as(LibC::Cmsghdr*)
+      header.value.cmsg_len = sizeof(LibC::Cmsghdr) + sizeof(Int32)
+      header.value.cmsg_level = LibC::SOL_SOCKET
+      header.value.cmsg_type = LibXev::SCM_RIGHTS
+      (control.to_unsafe.as(UInt8*) + sizeof(LibC::Cmsghdr)).as(Int32*).value = fd
+      byte = 0_u8
+      iov = LibC::Iovec.new(iov_base: pointerof(byte).as(Void*), iov_len: 1)
+      message = LibC::Msghdr.new(msg_iov: pointerof(iov), msg_iovlen: 1,
+        msg_control: control.to_unsafe.as(Void*), msg_controllen: sizeof(StaticArray(UInt64, 3)))
+      args = {@fd, pointerof(message), LibXev::MSG_NOSIGNAL, @write_timeout}
+      result = @runner.await(@group, pointerof(args)) { |l, c, cb, a| l.sendmsg(c, *a.value, &cb) }
+      fail(result, "sendmsg", "Write timed out") unless result.ok?
+    end
+
+    # :ditto:
+    def send_fd(io : IO::FileDescriptor | ::Socket | Stream | Listener) : Nil
+      send_fd(io.fd)
+    end
+
+    # Receives a file descriptor `#send_fd` sent from the peer of this Unix
+    # stream socket. The caller owns it; it is close-on-exec.
+    #
+    # The byte that carries the descriptor must be the next one the stream
+    # reads: a buffered read that takes it drops the descriptor. Turn off
+    # `#read_buffering` on streams that mix data and descriptors.
+    #
+    # Raises `IO::EOFError` when the peer closed the connection,
+    # `IO::TimeoutError` after `#read_timeout`, and `IO::Error` when the
+    # byte read carries no descriptor.
+    def receive_fd : Int32
+      check_open
+      control = StaticArray(UInt64, 3).new(0_u64)
+      byte = 0_u8
+      iov = LibC::Iovec.new(iov_base: pointerof(byte).as(Void*), iov_len: 1)
+      message = LibC::Msghdr.new(msg_iov: pointerof(iov), msg_iovlen: 1,
+        msg_control: control.to_unsafe.as(Void*), msg_controllen: sizeof(StaticArray(UInt64, 3)))
+      args = {@fd, pointerof(message), LibXev::MSG_CMSG_CLOEXEC, @read_timeout}
+      result = @runner.await(@group, pointerof(args)) { |l, c, cb, a| l.recvmsg(c, *a.value, &cb) }
+      fail(result, "recvmsg", "Read timed out") if result.raw < 0
+      raise IO::EOFError.new if result.raw == 0
+      header = control.to_unsafe.as(LibC::Cmsghdr*).value
+      if message.msg_controllen >= sizeof(LibC::Cmsghdr) + sizeof(Int32) &&
+         header.cmsg_level == LibC::SOL_SOCKET && header.cmsg_type == LibXev::SCM_RIGHTS
+        return (control.to_unsafe.as(UInt8*) + sizeof(LibC::Cmsghdr)).as(Int32*).value
+      end
+      raise IO::Error.new("No file descriptor received", target: self)
     end
 
     # Yields how to try the system call directly, unless the stream must

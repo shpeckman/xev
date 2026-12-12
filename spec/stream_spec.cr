@@ -139,6 +139,76 @@ describe Xev::Stream do
       runner.close
     end
 
+    it "connects to a name whose first address refuses" do
+      runner = Xev::Runner.new(kind)
+      # "localhost" resolves to ::1 and 127.0.0.1; only one of them listens.
+      {"127.0.0.1", "::1"}.each do |host|
+        listener = begin
+          Xev::Listener.tcp(runner, host, 0)
+        rescue Socket::Error
+          next # No IPv6 here.
+        end
+        port = listener.local_address.as(Socket::IPAddress).port
+        spawn { listener.accept { |client| client.puts client.gets.to_s.upcase } }
+        stream = Xev::Stream.connect(runner, "localhost", port)
+        stream.puts "eyeballs"
+        stream.gets.should eq "EYEBALLS"
+        stream.close
+        listener.close
+      end
+      runner.close
+    end
+
+    it "raises when no address of a name connects" do
+      runner = Xev::Runner.new(kind)
+      listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+      port = listener.local_address.as(Socket::IPAddress).port
+      listener.close
+      expect_raises(Socket::ConnectError) { Xev::Stream.connect(runner, "localhost", port) }
+      runner.close
+    end
+
+    it "passes file descriptors over a Unix socket" do
+      runner = Xev::Runner.new(kind)
+      left, right = UNIXSocket.pair
+      sender = Xev::Stream.new(runner, left.fd, close_fd: false, sync: true)
+      receiver = Xev::Stream.new(runner, right.fd, close_fd: false)
+      receiver.read_buffering = false
+      reader, writer = IO.pipe
+      spawn do
+        sender.print "data"
+        sender.send_fd(writer)
+      end
+      receiver.read_string(4).should eq "data"
+      fd = receiver.receive_fd
+      fd.should_not eq writer.fd
+      (LibC.fcntl(fd, LibC::F_GETFD) & LibC::FD_CLOEXEC).should_not eq 0
+      writer.close
+      passed = IO::FileDescriptor.new(fd)
+      passed.print "via"
+      passed.close
+      reader.gets_to_end.should eq "via"
+      reader.close
+      sender.close
+      receiver.close
+      left.close
+      right.close
+      runner.close
+    end
+
+    it "raises when the byte read carries no file descriptor" do
+      runner = Xev::Runner.new(kind)
+      left, right = UNIXSocket.pair
+      left.write("x".to_slice)
+      receiver = Xev::Stream.new(runner, right.fd, close_fd: false)
+      expect_raises(IO::Error, "No file descriptor received") { receiver.receive_fd }
+      left.close
+      expect_raises(IO::EOFError) { receiver.receive_fd }
+      receiver.close
+      right.close
+      runner.close
+    end
+
     it "talks over a Unix socket" do
       runner = Xev::Runner.new(kind)
       path = File.tempname("xev", ".sock")
@@ -166,6 +236,39 @@ describe Xev::Listener do
       listener.close
       result.receive.should be_nil
       expect_raises(IO::Error) { listener.accept }
+      runner.close
+    end
+
+    it "takes over sockets passed by the service manager" do
+      runner = Xev::Runner.new(kind)
+      listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
+      # Activation passes sockets from fd 3 on, which an event loop of this
+      # process holds: swap the listener in only for the call, which does not
+      # switch fibers, and put fd 3 back with its flags.
+      saved = LibC.fcntl(3, LibXev::F_DUPFD_CLOEXEC, 10)
+      flags = LibC.fcntl(3, LibC::F_GETFD)
+      LibC.dup2(listener.fd, 3).should eq 3
+      ENV["LISTEN_FDS"] = "1"
+      ENV["LISTEN_PID"] = Process.pid.to_s
+      ENV["LISTEN_FDNAMES"] = "http"
+      activated = Xev::Listener.activated(runner)
+      cloexec = LibC.fcntl(3, LibC::F_GETFD) & LibC::FD_CLOEXEC
+      if saved >= 0
+        LibC.dup2(saved, 3)
+        LibC.fcntl(3, LibC::F_SETFD, flags)
+        LibC.close(saved)
+      else
+        LibC.close(3)
+      end
+      activated.map(&.fd).should eq [3]
+      cloexec.should_not eq 0
+      {"LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES"}.each { |name| ENV[name]?.should be_nil }
+
+      ENV["LISTEN_FDS"] = "1"
+      ENV["LISTEN_PID"] = (Process.pid + 1).to_s
+      Xev::Listener.activated(runner).should be_empty
+      ENV["LISTEN_FDS"]?.should be_nil
+      listener.close
       runner.close
     end
 
