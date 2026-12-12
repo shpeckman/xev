@@ -604,7 +604,9 @@ describe Xev::Loop do
       waker = Thread.new { Thread.sleep(50.milliseconds); LibC.write(writer.fd, "x".to_unsafe, 1) }
       loop.run
       waker.join
-      (fired - armed).should be >= 20.milliseconds
+      # The deadline counts from the loop time refreshed after the wait, a
+      # moment before the callback runs; a stale time fired within microseconds.
+      (fired - armed).should be >= 19.milliseconds
       reader.close
       writer.close
       loop.close

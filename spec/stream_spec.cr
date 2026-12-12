@@ -7,15 +7,22 @@ private def echo_listener(runner)
   listener = Xev::Listener.tcp(runner, "127.0.0.1", 0)
   spawn do
     while client = listener.accept?
-      spawn do
-        while line = client.gets
-          client.puts line
-        end
-        client.close
-      end
+      echo(client)
     end
   end
   listener
+end
+
+# A fiber spawned inside the `while` above would share `client` with the
+# loop, which sets it to nil when the listener closes; passing it to a method
+# gives each fiber its own.
+private def echo(client)
+  spawn do
+    while line = client.gets
+      client.puts line
+    end
+    client.close
+  end
 end
 
 private def port(listener)

@@ -410,9 +410,10 @@ describe "thread pool work and hooks" do
     it "runs work on the pool and delivers its value" do
       loop = Xev::Loop.new(kind)
       threads = [] of Thread
+      lock = Thread::Mutex.new
       results = [] of Int32
       3.times do |i|
-        loop.work(Xev::Completion.new, -> { threads << Thread.current; i * 10 }) { |_, _, r| results << r.value; nil }
+        loop.work(Xev::Completion.new, -> { lock.synchronize { threads << Thread.current }; i * 10 }) { |_, _, r| results << r.value; nil }
       end
       loop.run
       results.sort.should eq [0, 10, 20]

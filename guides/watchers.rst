@@ -120,3 +120,10 @@ Several watchers may watch one signal; the previous handler comes back when
 the last one closes. ``SIGCHLD``, ``SIGSEGV``, ``SIGBUS``, ``SIGKILL`` and
 ``SIGSTOP`` belong to Crystal's runtime or the kernel and raise
 ``ArgumentError``.
+
+Crystal's own handlers (``Signal#trap``, ``Process.on_terminate``, and the
+ones ``require "spec"`` installs) run on Crystal's event loop, which a
+thread blocked in ``Loop#run`` does not drive. Once such a handler is
+installed, ``SIGTERM`` or ``SIGINT`` no longer stops that program; watch the
+signal with ``Xev::Signal`` instead. Without one, the default action still
+terminates the process.

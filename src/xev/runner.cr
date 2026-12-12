@@ -40,7 +40,6 @@ module Xev
         @loop.run
       ensure
         @loop.close
-        @async.close
       end
     end
 
@@ -73,9 +72,12 @@ module Xev
       @mutex.synchronize do
         return if @closed
         @closed = true
+        # Under the lock: the thread stops once `#drain` sees `@closed`, and
+        # the eventfd closes below only after no `#post` can still write it.
+        @async.notify
       end
-      @async.notify
       @context.wait
+      @async.close
     end
 
     # Reads from *fd* into *buffer*; see `Loop#read`.
@@ -364,8 +366,9 @@ module Xev
       @mutex.synchronize do
         raise RuntimeError.new("Runner is closed") if @closed
         @pending << block
+        # A non-empty queue was already signalled and not yet drained.
+        @async.notify if @pending.size == 1
       end
-      @async.notify
     end
 
     # Runs on the loop thread: submits queued operations and, once `#close`

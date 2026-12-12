@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.3] - 2026-12-12
+
+### Changed
+
+- `Xev::VERSION` reads `shard.yml` inside the compiler; building no longer
+  runs the `shards` program.
+
+### Fixed
+
+- `Runner#close` could write its wake-up to an eventfd the runner's thread
+  had already closed, raising `eventfd write: Bad file descriptor` or
+  writing into whatever file reused the descriptor. Operations posted while
+  closing had the same race.
+
 ## [1.2.2] - 2026-12-12
 
 ### Fixed
@@ -128,6 +142,7 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
+[1.2.3]: https://github.com/shpeckman/xev/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/shpeckman/xev/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/shpeckman/xev/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/shpeckman/xev/compare/v1.1.1...v1.2.0

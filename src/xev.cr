@@ -32,5 +32,5 @@ require "./xev/event_loop"
 # See `Loop` for the entry point.
 module Xev
   # Version of this shard.
-  VERSION = {{ `shards version #{__DIR__}/..`.chomp.stringify }}
+  VERSION = {{ read_file("#{__DIR__}/../shard.yml").lines.select(&.starts_with?("version:")).first.split(":")[1].strip }}
 end
