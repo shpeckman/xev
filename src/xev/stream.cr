@@ -19,7 +19,7 @@ module Xev
     # Waits for direct system calls on other threads; they never block.
     private def stop_direct : Nil
       @direct_calls.or(DIRECT_CLOSING, :acquire_release)
-      until @direct_calls.get(:acquire) == DIRECT_CLOSING
+      until @direct_calls.get(:acquire) == DIRECT_CLOSING # semcheck:disable BusyFiberLoop (waits out nonblocking calls)
         Fiber.yield
       end
     end

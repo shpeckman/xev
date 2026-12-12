@@ -472,6 +472,40 @@ describe "thread pool work and hooks" do
       loop.delete(hook)
       loop.close
     end
+
+    it "skips a hook an earlier hook reused for a timer" do
+      loop = Xev::Loop.new(kind)
+      events = [] of Symbol
+      second = Xev::Completion.new
+      loop.idle(Xev::Completion.new) do |l, _, _|
+        events << :first
+        l.delete(second)
+        l.timer(second, 1.millisecond) { events << :timer; nil }
+        nil
+      end
+      loop.idle(second) { events << :second; nil }
+      loop.run
+      events.should eq [:first, :timer]
+      loop.close
+    end
+
+    it "skips a hook an earlier hook moved to another list" do
+      loop = Xev::Loop.new(kind)
+      events = [] of Symbol
+      second = Xev::Completion.new
+      loop.prepare(Xev::Completion.new) do |l, _, _|
+        events << :first
+        l.delete(second)
+        l.check(second) { events << :check; nil }
+        nil
+      end
+      loop.prepare(second) { events << :second; nil }
+      loop.check(Xev::Completion.new) { events << :checks; nil }
+      loop.timer(Xev::Completion.new, 1.millisecond) { nil }
+      loop.run
+      events.should eq [:first, :checks, :check]
+      loop.close
+    end
   end
 end
 

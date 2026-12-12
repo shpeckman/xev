@@ -25,7 +25,7 @@ module Xev
         page, installed = Atomic::Ops.cmpxchg(slot, Pointer(UInt32).null, fresh, :sequentially_consistent, :sequentially_consistent)
         page = fresh if installed
       end
-      Atomic::Ops.atomicrmw(:add, page + fd % PAGE, 1_u32, :sequentially_consistent, false)
+      Atomic::Ops.atomicrmw(:add, page + fd % PAGE, 1_u32, :sequentially_consistent, false) # semcheck:disable DivModPair (a shift and a mask)
     end
   end
 

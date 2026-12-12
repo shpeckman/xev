@@ -590,7 +590,7 @@ module Xev
     end
 
     # Stores *s* and applies the features that need a second look at it.
-    private def commit(sqe : LibUring::Sqe*, s : LibUring::Sqe, c : Completion, op : Op) : Nil
+    private def commit(sqe : LibUring::Sqe*, s : LibUring::Sqe, c : Completion, op : Op) : Nil # semcheck:disable BigStructByValue (inlined)
       sqe.value = s
       fixed_file(sqe, op) unless @fixed.empty?
       link(sqe, c) if timed?(c)
@@ -619,7 +619,7 @@ module Xev
       sqe = next_sqe
       ts = @link_ts + (sqe - @sqes)
       ns = c.timeout_ns
-      ts.value = LibUring::KernelTimespec.new(tv_sec: ns // 1_000_000_000, tv_nsec: ns % 1_000_000_000)
+      ts.value = LibUring::KernelTimespec.new(tv_sec: ns // 1_000_000_000, tv_nsec: ns % 1_000_000_000) # semcheck:disable DivModPair (LLVM fuses the division)
       s = sqe.value
       s.opcode = LibUring::OP_LINK_TIMEOUT
       s.fd = -1
@@ -631,7 +631,7 @@ module Xev
 
     # Inlined: a call would copy the 64-byte SQE in and out.
     @[AlwaysInline]
-    private def rw(s : LibUring::Sqe, buffer : Bytes, offset : UInt64) : LibUring::Sqe
+    private def rw(s : LibUring::Sqe, buffer : Bytes, offset : UInt64) : LibUring::Sqe # semcheck:disable BigStructByValue (inlined)
       s.addr = buffer.to_unsafe.address
       s.len = buffer.size.to_u32
       s.off = offset

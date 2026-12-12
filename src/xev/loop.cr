@@ -217,13 +217,15 @@ module Xev
       end
     end
 
-    # Runs the callbacks of *list*, dropping hooks that do not rearm.
+    # Runs the callbacks of *list*, dropping hooks that do not rearm. A hook
+    # is in `hooks(c.op)` exactly while it is active, so the checks below skip
+    # hooks an earlier callback deleted or reused, without scanning *list*.
     private def run_hooks(list : Array(Completion)) : Nil
       return if list.empty?
       scratch = @hook_scratch
       scratch.concat(list)
       scratch.each do |c|
-        next unless c.state.active? && list.includes?(c)
+        next unless c.state.active? && c.op.hook? && hooks(c.op).same?(list)
         @delivered &+= 1 if c.op.idle?
         action = c.callback.call(self, c, Result.new(c.op, 0))
         remove_hook(c) unless action == Action::Rearm || !c.state.active?
@@ -784,7 +786,7 @@ module Xev
       total = @now.tv_nsec.to_i128 + Math.max(span, 0_i128)
       sec = @now.tv_sec.to_i128 + total // 1_000_000_000
       return LibUring::KernelTimespec.new(tv_sec: Int64::MAX, tv_nsec: 999_999_999) if sec > Int64::MAX
-      LibUring::KernelTimespec.new(tv_sec: sec.to_i64, tv_nsec: (total % 1_000_000_000).to_i64)
+      LibUring::KernelTimespec.new(tv_sec: sec.to_i64, tv_nsec: (total % 1_000_000_000).to_i64) # semcheck:disable DivModPair (LLVM fuses the division)
     end
   end
 end

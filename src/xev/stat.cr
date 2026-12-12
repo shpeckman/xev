@@ -2,7 +2,7 @@ module Xev
   # File metadata returned by `Loop#stat`, read with statx(2).
   struct Stat
     # File type, from the mode bits.
-    enum Type
+    enum Type # semcheck:disable EnumBaseType (never stored; public API)
       File
       Directory
       Symlink
