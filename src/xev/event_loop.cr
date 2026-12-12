@@ -126,7 +126,7 @@
           Timer
           # Runs `call` with the loop.
           Call
-          # Cancels `target`.
+          # Stops the select timeout timer `peer`.
           Cancel
           # Cancels every request waiting on `fd`.
           CancelFd
@@ -139,13 +139,23 @@
         property fd = -1
         property after = ::Time::Span.zero
         property call : Proc(Loop, Nil)?
-        property target : Completion?
+        # A select timeout's timer and the request that cancels it.
+        property peer : Request?
         property action : Channel::TimeoutAction?
         property result = Result.new(Op::Noop, 0)
         property qnext : Request?
         property fd_next : Request?
         property? tracked = false
         property? timeout_event = false
+        # Loop thread only: the fiber side is done with this select timeout.
+        property? disarmed = false
+        # For a select timeout timer: `QUEUED`, `STARTED` once the loop
+        # thread dispatched it, or `DROPPED` when deleted before that.
+        getter stage = Atomic(UInt8).new(0)
+
+        QUEUED  = 0_u8
+        STARTED = 1_u8
+        DROPPED = 2_u8
         @callback : Callback?
 
         def initialize(@owner : EventLoop, @fiber : Fiber?)
@@ -159,49 +169,45 @@
         end
       end
 
-      # The event behind a `select` timeout.
+      # The event behind a `select` timeout. Its timer requests come from
+      # a pool of the event loop, which takes them back once both their
+      # completions are dead.
       # :nodoc:
       class TimeoutEvent
         include Crystal::EventLoop::Event
 
-        @armed = false
-        @used = false
-        @timer : Request
+        @timer : Request?
 
         def initialize(@owner : EventLoop, @fiber : Fiber)
-          @timer = new_timer
         end
 
         def add(timeout : ::Time::Span, timeout_select_action : Channel::TimeoutAction? = nil) : Nil
           delete
-          @timer = new_timer if @used
-          @used = true
-          @armed = true
-          @timer.after = timeout
-          @timer.action = timeout_select_action
-          @owner.push(@timer)
+          timer = @owner.take_timeout(@fiber)
+          timer.after = timeout
+          timer.action = timeout_select_action
+          timer.stage.set(Request::QUEUED, :relaxed)
+          @timer = timer
+          @owner.push(timer)
         end
 
         def delete : Nil
-          return unless @armed
-          @armed = false
-          cancel = Request.new(@owner, nil)
-          cancel.kind = Request::Kind::Cancel
-          cancel.target = @timer.completion
-          @owner.push(cancel)
+          return unless timer = @timer
+          @timer = nil
+          # The loop thread may recycle *timer* once it sees the cancel or
+          # the drop, so it is not touched after this.
+          return if timer.stage.swap(Request::DROPPED, :acquire_release) == Request::QUEUED
+          @owner.push(timer.peer.not_nil!)
         end
 
         def free : Nil
           delete
         end
-
-        private def new_timer : Request
-          timer = Request.new(@owner, @fiber)
-          timer.kind = Request::Kind::Timer
-          timer.timeout_event = true
-          timer
-        end
       end
+
+      # Idle select timeout timers kept beyond this many are left to the
+      # garbage collector.
+      private MAX_IDLE_TIMEOUTS = 1024
 
       # Every open event loop, so closing an IO reaches the loop its fibers
       # wait in.
@@ -220,6 +226,10 @@
       @runnables = [] of Fiber
       @spare = [] of Fiber
       @pending = {} of Int32 => Request
+      # Idle select timeout timers; taken by any thread, returned by the loop
+      # thread.
+      @timeouts = [] of Request
+      @timeouts_lock = Thread::Mutex.new
 
       def initialize(parallelism : Int32)
         @loop = Loop.new(self.class.backend)
@@ -281,19 +291,43 @@
         @wake.notify if @polling.get(:sequentially_consistent) && @polling.swap(false, :sequentially_consistent)
       end
 
+      # Returns an idle select timeout timer for *fiber*, with its cancel
+      # request as `Request#peer`. Safe from any thread.
+      # :nodoc:
+      def take_timeout(fiber : Fiber) : Request
+        timer = @timeouts_lock.synchronize { @timeouts.pop? }
+        unless timer
+          timer = Request.new(self, nil)
+          timer.kind = Request::Kind::Timer
+          timer.timeout_event = true
+          cancel = Request.new(self, nil)
+          cancel.kind = Request::Kind::Cancel
+          cancel.peer = timer
+          timer.peer = cancel
+        end
+        timer.fiber = fiber
+        timer
+      end
+
       # Called on the loop thread when *req*'s completion finishes.
       # :nodoc:
       def complete(req : Request, result : Result) : Nil
         untrack(req)
         req.result = result
-        return unless fiber = req.fiber
-        if req.timeout_event?
-          return if result.canceled?
-          if action = req.action
-            return unless action.time_expired?
-          end
+        if req.kind.cancel?
+          settle_timeout(req.peer.not_nil!)
+          return
         end
-        @runnables << fiber
+        fiber = req.fiber
+        if req.timeout_event?
+          wake = !result.canceled? && fiber
+          if wake && (action = req.action)
+            wake = action.time_expired?
+          end
+          settle_timeout(req)
+          return unless wake
+        end
+        @runnables << fiber if fiber
       end
 
       # File descriptors
@@ -779,18 +813,42 @@
             @loop.add(c)
           end
         in .timer?
+          if req.timeout_event? && req.stage.swap(Request::STARTED, :acquire_release) == Request::DROPPED
+            req.disarmed = true
+            settle_timeout(req)
+            return
+          end
           @loop.update_now
           @loop.timer(c, req.after, &req.callback)
         in .call?
           req.call.try &.call(@loop)
         in .cancel?
-          target = req.target
-          @loop.cancel(target, c) { nil } if target && !target.state.dead?
+          timer = req.peer.not_nil!
+          timer.disarmed = true
+          target = timer.completion
+          if target.state.dead?
+            settle_timeout(timer)
+          else
+            @loop.cancel(target, c, &req.callback)
+          end
         in .cancel_fd?
           cancel_fd(req.fd)
         end
       rescue ex
         complete(req, Result.new(req.completion.op, -Errno::EINVAL.value))
+      end
+
+      # Returns select timeout *timer* to the pool once the fiber side gave it
+      # up and neither it nor its cancel is running.
+      private def settle_timeout(timer : Request) : Nil
+        return unless timer.disarmed? && timer.completion.state.dead?
+        return unless timer.peer.not_nil!.completion.state.dead?
+        timer.disarmed = false
+        timer.fiber = nil
+        timer.action = nil
+        @timeouts_lock.synchronize do
+          @timeouts << timer if @timeouts.size < MAX_IDLE_TIMEOUTS
+        end
       end
 
       private def cancel_fd(fd : Int32) : Nil

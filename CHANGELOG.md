@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- `Runner` operations reuse their completion, channel and callback, cutting
+  allocation from about 400 bytes to 16 bytes per call and latency with
+  many fibers by about a fifth.
+- With `-Devloop=xev`, `select` timeouts reuse their timers, and a timeout
+  the channel beats before the loop started its timer never reaches the
+  kernel.
+
 ## [1.2.6] - 2026-12-12
 
 ### Changed

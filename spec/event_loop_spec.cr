@@ -25,6 +25,49 @@ require "http/client"
       end
     end
 
+    it "reuses select timeouts a channel beat" do
+      channel = Channel(Int32).new
+      ping = Channel(Int32).new(1)
+      reader, writer = IO.pipe
+      spawn do
+        loop { ping.receive; channel.send(1) }
+      end
+      spawn do
+        buffer = Bytes.new(1)
+        loop { reader.read_fully(buffer); channel.send(1) }
+      end
+      # Alternates a sender the event loop never waits for with one woken
+      # through the pipe, so timers are dropped both before and after they
+      # start.
+      400.times do |i|
+        if i.even?
+          ping.send(1)
+        else
+          writer.write(Bytes[1])
+        end
+        select
+        when channel.receive
+        when timeout(5.milliseconds)
+          fail "timed out"
+        end
+      end
+      spawn { sleep 30.milliseconds; ping.send(1) }
+      started = Time.instant
+      select
+      when channel.receive
+        (Time.instant - started).should be >= 25.milliseconds
+      when timeout(1.second)
+        fail "timed out"
+      end
+      started = Time.instant
+      select
+      when channel.receive
+        fail "received"
+      when timeout(10.milliseconds)
+        (Time.instant - started).should be >= 10.milliseconds
+      end
+    end
+
     it "reads a pipe to EOF" do
       reader, writer = IO.pipe
       spawn { sleep 5.milliseconds; writer.puts "hello"; writer.close }
