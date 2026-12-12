@@ -202,7 +202,7 @@ module Xev
   # A completion holds one operation at a time. The loop keeps it alive while
   # it is queued or active; once its callback disarms it the completion can be
   # reused for another operation. Never reuse an `Active` completion.
-  class Completion
+  class Completion # semcheck:disable GodClass (one type per libxev API surface)
     getter op : Op = Op::Noop
     getter state : State = State::Dead
 

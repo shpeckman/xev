@@ -25,7 +25,7 @@ module Xev
   # Tagged user_data values: `0` marks internal SQEs whose result is ignored,
   # `WAKE` the thread pool's eventfd poll, and a completion address with bit
   # 0 set its linked timeout.
-  class Backend::Uring < Backend
+  class Backend::Uring < Backend # semcheck:disable GodClass (one io_uring ring and its submission state)
     private WAKE        = 2_u64
     private LINK_BIT    = 1_u64
     private FIXED_FILES =  1024

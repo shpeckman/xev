@@ -27,7 +27,7 @@ module Xev
   # ```
   #
   # A loop is not thread-safe; use `Async` to wake it from other threads.
-  class Loop
+  class Loop # semcheck:disable GodClass (one type per libxev API surface)
     include Ops
 
     # Returns the backend chosen at construction.

@@ -22,6 +22,8 @@ module Xev
     @wake = Completion.new
     @mutex = Mutex.new
     @pending = Deque(Loop ->).new
+    # The batch `#drain` runs, swapped with `@pending`; loop thread only.
+    @draining = Deque(Loop ->).new
     # Completions in flight by the fiber waiting on them; loop thread only.
     @inflight = {} of Fiber => Completion
     @closing = false
@@ -375,11 +377,16 @@ module Xev
     # was called, cancels everything still in flight.
     private def drain(l : Loop) : Nil
       ops, closed = @mutex.synchronize do
-        batch = @pending.dup
-        @pending.clear
+        batch = @pending
+        @pending = @draining
         {batch, @closed}
       end
-      ops.each &.call(l)
+      begin
+        ops.each &.call(l)
+      ensure
+        ops.clear
+        @draining = ops
+      end
       return unless closed
       @closing = true
       @inflight.each_value { |c| l.cancel(c, Completion.new) { nil } }
