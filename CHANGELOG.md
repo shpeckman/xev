@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.6] - 2026-12-12
+
+### Changed
+
+- Prepare, check and idle hooks no longer scan their whole list before each
+  callback to see whether an earlier callback removed them.
+
 ## [1.2.5] - 2026-12-12
 
 ### Added
@@ -159,6 +166,7 @@ for Linux.
 - `Xev::VERSION`.
 - Benchmarks ported from libxev and a Runner benchmark.
 
+[1.2.6]: https://github.com/shpeckman/xev/compare/v1.2.5...v1.2.6
 [1.2.5]: https://github.com/shpeckman/xev/compare/v1.2.4...v1.2.5
 [1.2.4]: https://github.com/shpeckman/xev/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/shpeckman/xev/compare/v1.2.2...v1.2.3
