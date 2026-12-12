@@ -46,11 +46,23 @@ module Xev
       queue.push(loop, c, Op::Pwrite, @fd, buffer, offset, block)
     end
 
+    # Reads into *buffers* in order, at *offset* or the current position.
+    fd_op readv
+
+    # Writes *buffers* in order, at *offset* or the current position.
+    fd_op writev
+
+    # Truncates or extends the file to *length* bytes.
+    fd_op ftruncate
+
+    # Allocates *length* bytes of the file from *offset*.
+    fd_op fallocate
+
     # Waits until the descriptor reports *events*; `Result#value` holds the
     # `PollEvents` that fired. A regular file is always ready.
     fd_op poll
 
-    # Closes the descriptor.
+    # Closes the descriptor; operations still waiting on it stop first.
     fd_op close
   end
 end

@@ -34,11 +34,17 @@ module Xev
     getter backend : BackendKind
 
     @impl : Backend
-    @live = LiveList.new
+    @live = LiveSet.new
     @now = LibUring::KernelTimespec.new
     @stopped = false
     @in_run = false
     @closed = false
+    # `#chain`: whether its block runs, and the chain it collects.
+    @chain_open = false
+    @chain_head : Completion? = nil
+    @chain_tail : Completion? = nil
+    # Operations `#close` stops, reused across calls.
+    @doomed = [] of Completion
 
     # :nodoc:
     getter active : Int32 = 0
@@ -174,8 +180,18 @@ module Xev
     end
 
     private def submit(c : Completion) : Nil
+      @chain_open ? enchain(c) : enqueue(c)
+    end
+
+    # Hands *c* to the backend; with *result*, it finishes with that
+    # kernel-convention result instead of running.
+    private def enqueue(c : Completion, result : Int32? = nil) : Nil
       raise ArgumentError.new("completion is already active") unless c.state.dead?
       c.clear_transient
+      if result
+        c.failed = true
+        c.task_result = result
+      end
       @active += 1
       @live.add(c)
       if c.op.hook?
@@ -184,6 +200,128 @@ module Xev
         c.state = State::Adding
         @impl.submit(c)
       end
+    end
+
+    # Runs *block*, collecting the operations it starts on this loop into a
+    # chain: each starts once the one before it succeeded, and fails with
+    # `Errno::ECANCELED` once one before it failed.
+    #
+    # An operation succeeds when it did all it was asked: reads, writes,
+    # `#readv`, `#writev`, `#splice` and `#sendfile` must move every byte
+    # (`#recv` and `#send` only with `MSG_WAITALL`), a timer must fire. On
+    # io_uring, consecutive operations without a timeout are linked in the
+    # kernel and start without a round trip through the loop; `#cancel` and
+    # `#delete` cannot reach one the kernel holds behind its predecessor, so
+    # cancel the running one instead. Raises `ArgumentError` for multishot
+    # operations, hooks and a nested `#chain`; when *block* raises, none of
+    # its operations start.
+    #
+    # ```
+    # loop.chain do
+    #   loop.write(c1, fd, data) { nil }
+    #   loop.fsync(c2, fd) { |_, _, r| puts r.ok?; nil }
+    # end
+    # ```
+    def chain(& : ->) : Nil
+      check_open
+      raise ArgumentError.new("nested Loop#chain") if @chain_open
+      @chain_open = true
+      begin
+        yield
+      rescue ex
+        drop_chain
+        raise ex
+      ensure
+        @chain_open = false
+      end
+      head = @chain_head
+      @chain_head = @chain_tail = nil
+      @impl.submit_chain(head) if head && head.state.adding? && !head.held
+    end
+
+    # Adds *c* to the open chain without submitting it, unless it is first.
+    @[NoInline]
+    private def enchain(c : Completion) : Nil
+      raise ArgumentError.new("completion is already active") unless c.state.dead?
+      raise ArgumentError.new("loop hooks cannot be chained") if c.op.hook?
+      c.clear_transient
+      @active += 1
+      @live.add(c)
+      c.state = State::Adding
+      if tail = @chain_tail
+        tail.chain_next = c
+        c.chain_prev = tail
+        c.held = true
+      else
+        @chain_head = c
+      end
+      @chain_tail = c
+    end
+
+    # Forgets the chain a raising `#chain` block started.
+    private def drop_chain : Nil
+      node = @chain_head
+      @chain_head = @chain_tail = nil
+      while c = node
+        node = c.chain_next
+        c.chain_prev = c.chain_next = nil
+        next unless c.held || c.state.adding?
+        c.held = false
+        c.state = State::Dead
+        @active -= 1
+        @live.remove(c)
+      end
+    end
+
+    # Detaches finished *c* from its chain and starts the next operation,
+    # or fails it unless *ok*.
+    @[NoInline]
+    private def unchain(c : Completion, ok : Bool) : Nil
+      c.chain_prev.try &.chain_next = nil
+      c.chain_prev = nil
+      return unless succ = c.chain_next
+      c.chain_next = nil
+      succ.chain_prev = nil
+      return unless succ.held
+      succ.held = false
+      if ok
+        @impl.submit_chain(succ)
+      else
+        succ.failed = true
+        succ.task_result = -Errno::ECANCELED.value
+        @impl.submit(succ)
+      end
+    end
+
+    # Returns `true` when *c* did all it was asked, so its chain goes on.
+    private def chain_ok?(c : Completion, res : Int32) : Bool
+      op = c.op
+      return res >= 0 || res == -Errno::ETIME.value if op.timer?
+      return false if res < 0
+      case op
+      when .read?, .pread?, .write?, .pwrite?
+        c.ring ? res > 0 : res == c.buffer.size
+      when .recv?, .send?
+        c.ring ? res > 0 : c.flags & LibXev::MSG_WAITALL == 0 || res == c.buffer.size
+      when .readv?, .writev?
+        res == c.iovec_total
+      when .splice?, .sendfile?
+        res == c.splice.len.to_i64
+      else
+        true
+      end
+    end
+
+    # Finishes queued *c* with *res* without running its operation, taking
+    # it out of a chain first when it waits there.
+    private def fail_pending(c : Completion, res : Int32) : Nil
+      c.failed = true
+      c.task_result = res
+      return unless c.held
+      c.held = false
+      c.chain_prev.try &.chain_next = nil
+      c.chain_prev = nil
+      @impl.submit(c)
     end
 
     @[NoInline]
@@ -202,6 +340,7 @@ module Xev
 
     private def check_multishot(multishot : Bool, timeout : Time::Span?) : Nil
       raise ArgumentError.new("multishot operations take no timeout") if multishot && timeout
+      raise ArgumentError.new("multishot operations cannot be chained") if multishot && @chain_open
     end
 
     private def fs_data(path : String, path2 : UInt8* = Pointer(UInt8).null, dirfd2 : Int32 = 0, mode : UInt32 = 0) : LibXev::FsData
@@ -261,11 +400,35 @@ module Xev
 
     # Reads from *fd* at its current position into a buffer picked from
     # *ring* once data is there; `Result#buffer` holds the bytes read.
-    def read(c : Completion, fd : Int32, ring : BufferRing, timeout : Time::Span? = nil, &block : Loop, Completion, Result -> Action?) : Nil
+    #
+    # With *multishot* on io_uring (Linux 6.7), one submission keeps
+    # reading, as `#recv` does; *fd* must be pollable, such as a pipe.
+    # *multishot* excludes *timeout*.
+    def read(c : Completion, fd : Int32, ring : BufferRing, multishot : Bool = false, timeout : Time::Span? = nil,
+             &block : Loop, Completion, Result -> Action?) : Nil
+      check_multishot(multishot, timeout)
       c.prepare(Op::Read, block, fd)
       c.ring = true
       c.buffer_ring = ring
+      c.multishot = multishot && @backend.io_uring?
       start(c, timeout)
+    end
+
+    # Reads from *fd* into *buffers* in order, at *offset* or, when it is
+    # `nil`, at the current position; see readv(2). *buffers* and their
+    # contents must stay unchanged until the callback runs.
+    def readv(c : Completion, fd : Int32, buffers : Indexable(Bytes), offset : Int64? = nil, timeout : Time::Span? = nil,
+              &block : Loop, Completion, Result -> Action?) : Nil
+      iov = c.iovecs(buffers)
+      start(c.prepare(Op::Readv, block, fd, iov, offset || -1_i64), timeout)
+    end
+
+    # Writes *buffers* to *fd* in order, at *offset* or, when it is `nil`,
+    # at the current position; see writev(2). See `#readv`.
+    def writev(c : Completion, fd : Int32, buffers : Indexable(Bytes), offset : Int64? = nil, timeout : Time::Span? = nil,
+               &block : Loop, Completion, Result -> Action?) : Nil
+      iov = c.iovecs(buffers)
+      start(c.prepare(Op::Writev, block, fd, iov, offset || -1_i64), timeout)
     end
 
     # Reads from *fd* at *offset* into *buffer*.
@@ -378,10 +541,50 @@ module Xev
 
     # Closes *fd*, dropping it from the fixed file table first; see
     # `#register_fd`.
+    #
+    # Operations still waiting on *fd* stop first and finish with
+    # `Errno::ECANCELED`, except those chained before this close in a
+    # `#chain`. Thread pool work already running on *fd* cannot be
+    # interrupted and finishes on its own.
     def close(c : Completion, fd : Int32, &block : Loop, Completion, Result -> Action?) : Nil
+      check_open
       c.prepare(Op::Close, block, fd)
+      if @chain_open
+        add(c)
+        stop_ops_on(fd, c)
+      else
+        stop_ops_on(fd, c)
+        add(c)
+      end
       @impl.unregister_fd(fd)
-      add(c)
+    end
+
+    # Stops the operations on *fd* other than *close* and those chained
+    # before it.
+    private def stop_ops_on(fd : Int32, close : Completion) : Nil
+      doomed = @doomed
+      @live.each_on(fd) do |o|
+        doomed << o unless o.same?(close) || precedes?(o, close)
+      end
+      doomed.each do |o|
+        if o.state.adding?
+          fail_pending(o, -Errno::ECANCELED.value)
+        elsif !o.stopping && !o.pooled
+          stop(o)
+        end
+      end
+    ensure
+      @doomed.clear
+    end
+
+    # Returns `true` when *c* is chained before *last*.
+    private def precedes?(c : Completion, last : Completion) : Bool
+      node = last.chain_prev
+      while n = node
+        return true if n.same?(c)
+        node = n.chain_prev
+      end
+      false
     end
 
     # Shuts down *how* of socket *fd*.
@@ -484,6 +687,64 @@ module Xev
       add(c)
     end
 
+    # Truncates or extends file *fd* to *length* bytes.
+    def ftruncate(c : Completion, fd : Int32, length : Int64, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Ftruncate, block, fd, offset: length))
+    end
+
+    # Allocates *length* bytes of file *fd* from *offset* with fallocate(2)
+    # *mode*; `0` also extends the file.
+    def fallocate(c : Completion, fd : Int32, offset : Int64, length : Int64, mode : Int32 = 0,
+                  &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Fallocate, block, fd, offset: offset, flags: mode)
+      c.len = length
+      add(c)
+    end
+
+    # Creates a socket; `Result#value` returns its descriptor, which is
+    # non-blocking and close-on-exec.
+    def socket(c : Completion, family : ::Socket::Family, type : ::Socket::Type, protocol : ::Socket::Protocol = :ip,
+               &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Socket, block)
+      c.socket = LibXev::SocketData.new(family: family.value.to_i32, type: type.value, protocol: protocol.value)
+      add(c)
+    end
+
+    # Binds socket *fd* to *address*.
+    def bind(c : Completion, fd : Int32, address : ::Socket::Address, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::Bind, block, fd)
+      c.store_address(address)
+      add(c)
+    end
+
+    # Marks socket *fd* as accepting connections, queueing up to *backlog*.
+    def listen(c : Completion, fd : Int32, backlog : Int32 = ::Socket::SOMAXCONN, &block : Loop, Completion, Result -> Action?) : Nil
+      add(c.prepare(Op::Listen, block, fd, flags: backlog))
+    end
+
+    # Waits until `#futex_wake` wakes *address* while it still holds
+    # *expected*; fails with `Errno::EAGAIN` at once when it does not.
+    # Wakes from other threads use futex(2) `FUTEX_WAKE_PRIVATE` on the same
+    # word.
+    #
+    # Without io_uring futex support (Linux 6.7) the wait blocks a thread
+    # pool thread and cannot be canceled, so give it a *timeout*. *address*
+    # must stay valid until the callback runs.
+    def futex_wait(c : Completion, address : UInt32*, expected : UInt32, timeout : Time::Span? = nil,
+                   &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::FutexWait, block, offset: expected.to_i64)
+      c.futex = address
+      start(c, timeout)
+    end
+
+    # Wakes up to *count* waiters on *address*; `Result#value` returns how
+    # many woke.
+    def futex_wake(c : Completion, address : UInt32*, count : Int32 = 1, &block : Loop, Completion, Result -> Action?) : Nil
+      c.prepare(Op::FutexWake, block, offset: count.to_i64)
+      c.futex = address
+      add(c)
+    end
+
     # Runs *task* on the loop's thread pool; `Result#value` returns what it
     # returned, negative errno values being errors. *task* must not touch the
     # loop.
@@ -556,7 +817,14 @@ module Xev
       raise ArgumentError.new("hooks stop with Loop#delete") if target.op.hook? && !target.state.dead?
       c.prepare(Op::Cancel, block)
       c.target = target
-      add(c)
+      if target.held
+        # Waits in a chain, out of the backend's reach.
+        check_open
+        fail_pending(target, -Errno::ECANCELED.value)
+        enqueue(c, 0)
+      else
+        add(c)
+      end
     end
 
     # Stops *c* without running its callback; does nothing when *c* is dead.
@@ -576,15 +844,22 @@ module Xev
           ring.recycle(bid)
         end
         finish_timeout(c) if c.timeout_ns > 0
+        c.held = false
         c.state = State::Dead
         @active -= 1
         @live.remove(c)
+        unchain(c, false) if c.chain_prev || c.chain_next
       else
         c.callback = IGNORE
-        cancel = (@spare_cancels.pop? || Completion.new).prepare(Op::Cancel, SPARE)
-        cancel.target = c
-        submit(cancel)
+        stop(c)
       end
+    end
+
+    # Cancels active *c* through a spare completion.
+    private def stop(c : Completion) : Nil
+      cancel = (@spare_cancels.pop? || Completion.new).prepare(Op::Cancel, SPARE)
+      cancel.target = c
+      enqueue(cancel)
     end
 
     # Adds *fd* to io_uring's fixed file table, which saves the kernel a file
@@ -732,6 +1007,7 @@ module Xev
         return false
       end
 
+      unchain(c, chain_ok?(c, res)) if c.chain_prev || c.chain_next
       action = invoke(c, res, flags)
       action == Action::Rearm && c.state.dead?
     end

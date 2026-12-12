@@ -18,6 +18,12 @@ module Xev
     # Starts or queues *c*, whose state is `State::Adding`.
     abstract def submit(c : Completion) : Nil
 
+    # Starts *head*, the first queued operation of a `Loop#chain`; the
+    # operations held after it start once it finished.
+    def submit_chain(head : Completion) : Nil
+      submit(head)
+    end
+
     # Delivers ready results to *loop*; blocks for at least one result when *wait*.
     abstract def tick(loop : Loop, wait : Bool) : Nil
 

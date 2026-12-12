@@ -655,9 +655,10 @@ describe Xev::Loop do
     File.delete(path)
   end
 
-  # 208 bytes before per-operation timeouts added an 8-byte deadline.
-  it "keeps a completion within 216 bytes" do
-    instance_sizeof(Xev::Completion).should be <= 216
+  # 208 bytes before per-operation timeouts added an 8-byte deadline, 216
+  # before `Loop#chain` added the two chain links.
+  it "keeps a completion within 232 bytes" do
+    instance_sizeof(Xev::Completion).should be <= 232
   end
 
   # Larger results are passed to callbacks in memory instead of registers.

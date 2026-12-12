@@ -5,7 +5,7 @@
 #     bench/compare.sh BASE_DIR HEAD_DIR [RUNS]
 #
 # Builds each benchmark in both checkouts, runs it RUNS times (default 5) per
-# checkout and backend, alternating between them so both see the same load,
+# checkout and backend (passed as the first argument and as XEV_BACKEND), alternating between them so both see the same load,
 # and compares the medians. XEV_BENCH_THRESHOLD is the allowed slowdown in
 # percent (default 20); XEV_BENCH_BACKENDS the backends (default
 # "io_uring epoll"). Prints a Markdown table, also appended to
@@ -37,6 +37,13 @@ metrics=(
   "ping_udp round trips/s|ping_udp|200000|s/.*: \([0-9.]*\) roundtrips\/s.*/\1/p|up"
   "runner awaited alone ns/op|runner|100000 8|s/^runner x1 *\([0-9.]*\) ns\/op.*/\1/p|down"
   "runner from 8 fibers ns/op|runner|100000 8|s/^runner x8 *\([0-9.]*\) ns\/op.*/\1/p|down"
+  "-Devloop=xev pipe round trips/s|evloop|100000|s/^xev [a-z_]* pipe: \([0-9.]*\) roundtrips\/s.*/\1/p|up"
+  "-Devloop=xev TCP round trips/s|evloop|100000|s/^xev [a-z_]* tcp: \([0-9.]*\) roundtrips\/s.*/\1/p|up"
+)
+
+# Compiler flags of benchmarks that need them.
+declare -A build_flags=(
+  [evloop]="-Devloop=xev"
 )
 
 # The distinct benchmark runs behind the metrics: "benchmark|arguments".
@@ -54,7 +61,8 @@ build() {
   local tree=$1 name=$2 bench=$3
   mkdir -p "$work/bin/$name"
   if [ -f "$tree/bench/$bench.cr" ]; then
-    (cd "$tree" && crystal build --release "bench/$bench.cr" -o "$work/bin/$name/$bench")
+    # shellcheck disable=SC2086
+    (cd "$tree" && crystal build --release ${build_flags[$bench]-} "bench/$bench.cr" -o "$work/bin/$name/$bench")
   fi
 }
 
@@ -79,7 +87,7 @@ for backend in $backends; do
         dir=$(out_dir "$tree" "$backend" "$key")
         mkdir -p "$dir"
         # shellcheck disable=SC2086
-        "$bin" "$backend" $args >"$dir/$i" 2>&1 || echo "failed" >>"$dir/$i"
+        XEV_BACKEND=$backend "$bin" "$backend" $args >"$dir/$i" 2>&1 || echo "failed" >>"$dir/$i"
       done
     done
   done

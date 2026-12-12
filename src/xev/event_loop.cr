@@ -19,6 +19,11 @@
     # :nodoc:
     property? __xev_nowait = true
 
+    # Whether io_uring writes try `RWF_NOWAIT` first; cleared when the file
+    # system does not support it.
+    # :nodoc:
+    property? __xev_nowait_write = true
+
     # :nodoc:
     def __xev_wait(&)
       @__xev_waiters.add(1, :sequentially_consistent)
@@ -417,7 +422,11 @@
 
       def write(file_descriptor : Crystal::System::FileDescriptor, slice : Bytes) : Int32
         fd = file_descriptor.fd
-        unless @uring
+        if @uring
+          if n = write_nowait(file_descriptor, slice)
+            return n
+          end
+        else
           loop do
             ret = LibC.write(fd, slice, slice.size)
             return ret.to_i32 if ret >= 0
@@ -447,6 +456,7 @@
       def reopened(file_descriptor : Crystal::System::FileDescriptor) : Nil
         FdGeneration.bump(file_descriptor.fd)
         file_descriptor.__xev_nowait = true
+        file_descriptor.__xev_nowait_write = true
         cancel_waiters(file_descriptor)
       end
 
@@ -478,6 +488,19 @@
         # tmpfs, terminals and old kernels; don't ask again for this fd.
         errno = Errno.value
         file_descriptor.__xev_nowait = false if errno.eopnotsupp? || errno.einval?
+        nil
+      end
+
+      # Writes what fits without blocking the thread (`RWF_NOWAIT`): a pipe's
+      # free space, or cached file pages. Returns `nil` when the write has to
+      # go through the ring, which also reports any error.
+      private def write_nowait(file_descriptor, slice : Bytes) : Int32?
+        return unless file_descriptor.__xev_nowait_write?
+        iov = LibC::Iovec.new(iov_base: slice.to_unsafe.as(Void*), iov_len: slice.size)
+        ret = LibXev.pwritev2(file_descriptor.fd, pointerof(iov), 1, -1_i64, LibXev::RWF_NOWAIT)
+        return ret.to_i32 if ret >= 0
+        errno = Errno.value
+        file_descriptor.__xev_nowait_write = false if errno.eopnotsupp? || errno.einval?
         nil
       end
 

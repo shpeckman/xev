@@ -187,6 +187,34 @@ module Xev
     # Creates directory *path*; see `Loop#mkdir`.
     await_op mkdir
 
+    # Reads from *fd* into *buffers* in order; see `Loop#readv`.
+    await_op readv
+
+    # Writes *buffers* to *fd* in order; see `Loop#writev`.
+    await_op writev
+
+    # Truncates or extends file *fd* to *length* bytes; see `Loop#ftruncate`.
+    await_op ftruncate
+
+    # Allocates *length* bytes of file *fd*; see `Loop#fallocate`.
+    await_op fallocate
+
+    # Creates a socket; the result's value is the new fd. See `Loop#socket`.
+    await_op socket
+
+    # Binds socket *fd* to *address*; see `Loop#bind`.
+    await_op bind
+
+    # Marks socket *fd* as accepting connections; see `Loop#listen`.
+    await_op listen
+
+    # Waits for a wake on *address* while it holds *expected*; see
+    # `Loop#futex_wait`.
+    await_op futex_wait
+
+    # Wakes up to *count* waiters on *address*; see `Loop#futex_wake`.
+    await_op futex_wake
+
     # Returns the metadata of *path*, or `nil` with the failed result; see
     # `Loop#stat`.
     def stat(path : String, follow_symlinks : Bool = true, dir : Int32 = LibXev::AT_FDCWD) : {Result, Stat?}

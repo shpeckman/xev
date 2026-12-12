@@ -10,10 +10,12 @@ uses them runs everywhere.
 Multishot
 ---------
 
-``accept(…, multishot: true)`` (Linux 5.19) and
-``recv(…, ring, multishot: true)`` (Linux 6.0) keep producing results from one
-submission while the callback returns ``Action::Rearm``. Elsewhere the loop
-resubmits. Multishot operations take no *timeout*.
+``accept(…, multishot: true)`` (Linux 5.19),
+``recv(…, ring, multishot: true)`` (Linux 6.0) and
+``read(…, ring, multishot: true)`` (Linux 6.7, pipes and sockets) keep
+producing results from one submission while the callback returns
+``Action::Rearm``. Elsewhere the loop resubmits. Multishot operations take no
+*timeout*.
 
 Provided buffer rings
 ---------------------

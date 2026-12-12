@@ -51,8 +51,30 @@ Operations
 Each operation takes a ``Completion`` and a block: ``noop``, ``read``,
 ``pread``, ``write``, ``pwrite``, ``recv``, ``send``, ``recvmsg``,
 ``sendmsg``, ``accept``, ``connect``, ``close``, ``shutdown``, ``poll``,
-``timer``, ``timer_reset``, ``cancel``, and ``add`` to resubmit a completion
-as is. File system operations are covered in `Files <files.rst>`_.
+``readv``, ``writev``, ``socket``, ``bind``, ``listen``, ``futex_wait``,
+``futex_wake``, ``timer``, ``timer_reset``, ``cancel``, and ``add`` to
+resubmit a completion as is. File system operations are covered in
+`Files <files.rst>`_.
+
+``readv`` and ``writev`` take several buffers and fill or drain them in
+order, at the current position or at *offset*. The buffer list is copied, but
+the buffers themselves must stay alive until the callback runs.
+
+.. code-block:: crystal
+
+   loop.writev(c, fd, [header, body]) { |_, _, r| puts r.value; nil }
+
+``socket`` yields a new non-blocking, close-on-exec descriptor in
+``Result#value``; ``bind`` and ``listen`` set it up. ``futex_wait`` finishes
+once another thread calls ``futex_wake`` on the same 32-bit word, or at once
+with ``Errno::EAGAIN`` when the word no longer holds *expected*. Without
+io_uring's futex opcodes (Linux 6.7), a wait occupies a thread of the pool
+and cannot be canceled, so give it a *timeout*.
+
+``close(c, fd)`` first stops the operations still waiting on *fd*: their
+callbacks see ``Result#canceled?``, and the descriptor closes after them.
+Operations already running on the thread pool cannot be interrupted and
+finish on their own.
 
 ``delete(c)`` stops *c* without running its callback; *c* may stay active
 until the kernel or the thread pool lets go of it, so reuse it once
@@ -156,6 +178,33 @@ Timers
 ``ArgumentError`` for a completion running another operation. Keep *cancel*
 alive until the timer fires. ``cancel(target, c)`` finishes *target* with
 ``TimerTrigger::Cancel`` (timers) or ``Result#canceled?`` (I/O).
+
+Chains
+------
+
+``chain`` submits the operations its block starts as a chain: each starts
+once the one before it succeeded. When one fails, or reads or writes fewer
+bytes than its buffers hold, the rest finish with ``Errno::ECANCELED``.
+
+.. code-block:: crystal
+
+   loop.chain do
+     loop.write(c1, fd, request) { nil }
+     loop.read(c2, fd, response) { |_, _, r| puts r.value; nil }
+     loop.close(c3, fd) { nil }
+   end
+
+io_uring links consecutive chained operations in the kernel
+(``IOSQE_IO_LINK``), so they run without returning to the loop between
+them; elsewhere the loop starts each one when the previous callback runs.
+Hooks and multishot operations cannot be chained. ``cancel`` and ``delete``
+stop a chained operation that has not started, along with the rest of its
+chain. One the kernel already holds behind its predecessor cannot be reached
+that way: its cancel fails with ``Errno::ENOENT``, and canceling the
+operation that runs stops the rest instead. When the block raises, none of
+its operations start.
+
+A ``close`` in a chain leaves the operations chained before it alone.
 
 Hooks
 -----

@@ -55,6 +55,8 @@ lib LibUring
   IORING_FSYNC_DATASYNC   = 1_u32
 
   OP_NOP            =  0_u8
+  OP_READV          =  1_u8
+  OP_WRITEV         =  2_u8
   OP_FSYNC          =  3_u8
   OP_READ_FIXED     =  4_u8
   OP_WRITE_FIXED    =  5_u8
@@ -67,6 +69,7 @@ lib LibUring
   OP_ASYNC_CANCEL   = 14_u8
   OP_LINK_TIMEOUT   = 15_u8
   OP_CONNECT        = 16_u8
+  OP_FALLOCATE      = 17_u8
   OP_OPENAT         = 18_u8
   OP_CLOSE          = 19_u8
   OP_FILES_UPDATE   = 20_u8
@@ -80,7 +83,19 @@ lib LibUring
   OP_RENAMEAT       = 35_u8
   OP_UNLINKAT       = 36_u8
   OP_MKDIRAT        = 37_u8
+  OP_SOCKET         = 45_u8
   OP_SEND_ZC        = 47_u8
+  OP_READ_MULTISHOT = 49_u8
+  OP_FUTEX_WAIT     = 51_u8
+  OP_FUTEX_WAKE     = 52_u8
+  OP_FTRUNCATE      = 55_u8
+  OP_BIND           = 56_u8
+  OP_LISTEN         = 57_u8
+
+  # futex2 flags of the futex opcodes: 32-bit word, process-private.
+  FUTEX2_SIZE_U32        =            0x02
+  FUTEX2_PRIVATE         =             128
+  FUTEX_BITSET_MATCH_ANY = 0xffff_ffff_u64
 
   struct SqringOffsets
     head : UInt32

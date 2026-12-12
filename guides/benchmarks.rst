@@ -14,6 +14,8 @@ them all.
    crystal run --release bench/ping_udp.cr -- auto 500000
    crystal run --release bench/udp_pummel.cr -- auto 1000000
    crystal run --release bench/runner.cr -- auto 200000 8 0
+   crystal build --release -Devloop=xev bench/evloop.cr -o evloop
+   XEV_BACKEND=epoll ./evloop 100000
 
 ``async_pummel`` and ``async`` also take a thread count before the count.
 ``million_timers`` spreads its deadlines over *count* / 1000 milliseconds, as
@@ -28,6 +30,12 @@ microseconds); concurrent fibers share the wakeups, which brings the overhead
 down to well under a microsecond on io_uring. The last argument is the
 runner's *spin* in microseconds: spinning saves the runner thread's wakeup,
 which helps a fiber awaiting alone and costs some throughput with many.
+
+``evloop`` is not a libxev port either: it bounces a byte between two fibers
+over a pipe pair and over a loopback TCP connection through standard library
+``IO``. Built with ``-Devloop=xev`` it runs on xev, with the backend taken
+from ``XEV_BACKEND``; built without the flag it measures Crystal's own event
+loop for comparison.
 
 Baseline
 --------
@@ -68,7 +76,8 @@ checkouts see the same machine load and absolute numbers do not matter. It
 prints a Markdown table and exits with 1 when a metric got slower by more than
 ``XEV_BENCH_THRESHOLD`` percent (20 by default); ``XEV_BENCH_BACKENDS`` picks
 the backends. ``million_timers`` and ``udp_pummel`` are left out, being
-bound by their schedule and by kernel drops.
+bound by their schedule and by kernel drops; ``evloop`` is built with
+``-Devloop=xev``.
 
 .. code-block:: sh
 

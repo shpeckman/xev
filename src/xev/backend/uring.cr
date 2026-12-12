@@ -210,6 +210,38 @@ module Xev
       end
     end
 
+    # Links the run of operations from *head* that the kernel can chain on
+    # its own, so each starts without a round trip through the loop.
+    def submit_chain(head : Completion) : Nil
+      count = 0_u32
+      node = head
+      while (n = node) && (count == 0 || n.held) && linkable?(n)
+        count += 1
+        node = n.chain_next
+      end
+      return submit(head) if count < 2 || !@overflow.empty? || free_sqes < count
+      n = head
+      count.times do |i|
+        n.held = false
+        prep(n)
+        break if i == count - 1
+        sqe = @sqes + ((@local_tail &- 1) & @sq_mask)
+        s = sqe.value
+        s.flags |= LibUring::IOSQE_IO_LINK
+        sqe.value = s
+        n = n.chain_next.not_nil!
+      end
+    end
+
+    # Returns `true` when *c* takes exactly one SQE of its own and fails the
+    # kernel link the way `Loop#chain` fails the chain.
+    private def linkable?(c : Completion) : Bool
+      return false if c.failed || c.timeout_ns > 0 || c.ring || c.zerocopy || c.multishot
+      op = c.op
+      return false if op.timer? || op.cancel? || op.work? || op.sendfile?
+      (opcode = optional_opcode(op)).nil? || supports?(opcode)
+    end
+
     def tick(loop : Loop, wait : Bool) : Nil
       enable if @disabled
       flush_stops unless @stops.empty?
@@ -364,7 +396,7 @@ module Xev
     end
 
     private def timed?(c : Completion) : Bool
-      c.timeout_ns > 0 && !c.multishot
+      c.timeout_ns > 0 && !c.multishot && !c.failed
     end
 
     private def sqes_needed(c : Completion) : UInt32
@@ -425,7 +457,7 @@ module Xev
     # reap-deliver-rearm path, which costs several percent on busy loops.
     private def prep(c : Completion) : Nil
       op = c.op
-      return prep_rare(c) if op >= Op::Splice
+      return prep_rare(c) if op >= Op::Splice || c.failed
       c.state = State::Active
       sqe = next_sqe
       s = sqe.value
@@ -523,9 +555,13 @@ module Xev
     @[NoInline]
     private def prep_rare(c : Completion) : Nil
       op = c.op
-      if op.work? || op.fs? && !supports?(fs_opcode(op))
-        schedule(c)
-        return
+      return preset(c) if c.failed
+      if op.work? || (opcode = optional_opcode(op)) && !supports?(opcode)
+        return schedule(c) if op.work? || op.fs? || op.ftruncate? || op.fallocate? || op.futex_wait?
+        # Quick system calls: run them here and post the result.
+        c.failed = true
+        c.task_result = c.perform
+        return preset(c)
       end
       c.state = State::Active
       sqe = next_sqe
@@ -534,6 +570,38 @@ module Xev
       s.fd = c.fd
       buffer = c.buffer
       case op
+      when .readv?, .writev?
+        s.opcode = op.readv? ? LibUring::OP_READV : LibUring::OP_WRITEV
+        s.addr = c.iovec_ptr.address
+        s.len = c.iovec_count.to_u32
+        s.off = c.offset.to_u64!
+      when .ftruncate?
+        s.opcode = LibUring::OP_FTRUNCATE
+        s.off = c.offset.to_u64!
+      when .fallocate?
+        s.opcode = LibUring::OP_FALLOCATE
+        s.off = c.offset.to_u64!
+        s.addr = c.len.to_u64!
+        s.len = c.flags.to_u32!
+      when .socket?
+        sock = c.socket
+        s.opcode = LibUring::OP_SOCKET
+        s.fd = sock.family
+        s.off = (sock.type | LibC::SOCK_CLOEXEC | LibC::SOCK_NONBLOCK).to_u64!
+        s.len = sock.protocol.to_u32!
+      when .bind?
+        s.opcode = LibUring::OP_BIND
+        s.addr = c.addr_ptr.address
+        s.off = c.addrlen.to_u64
+      when .listen?
+        s.opcode = LibUring::OP_LISTEN
+        s.len = c.flags.to_u32!
+      when .futex_wait?, .futex_wake?
+        s.opcode = op.futex_wait? ? LibUring::OP_FUTEX_WAIT : LibUring::OP_FUTEX_WAKE
+        s.fd = LibUring::FUTEX2_SIZE_U32 | LibUring::FUTEX2_PRIVATE
+        s.addr = c.futex.address
+        s.off = c.offset.to_u64!
+        s.addr3 = LibUring::FUTEX_BITSET_MATCH_ANY
       when .splice?
         sp = c.splice
         s.opcode = LibUring::OP_SPLICE
@@ -605,14 +673,34 @@ module Xev
       link_timeout(c)
     end
 
-    private def fs_opcode(op : Op) : UInt8
+    # Returns the opcode of operations older kernels lack, or `nil`.
+    private def optional_opcode(op : Op) : UInt8?
       case op
-      when .open?   then LibUring::OP_OPENAT
-      when .stat?   then LibUring::OP_STATX
-      when .rename? then LibUring::OP_RENAMEAT
-      when .unlink? then LibUring::OP_UNLINKAT
-      else               LibUring::OP_MKDIRAT
+      when .open?       then LibUring::OP_OPENAT
+      when .stat?       then LibUring::OP_STATX
+      when .rename?     then LibUring::OP_RENAMEAT
+      when .unlink?     then LibUring::OP_UNLINKAT
+      when .mkdir?      then LibUring::OP_MKDIRAT
+      when .ftruncate?  then LibUring::OP_FTRUNCATE
+      when .fallocate?  then LibUring::OP_FALLOCATE
+      when .socket?     then LibUring::OP_SOCKET
+      when .bind?       then LibUring::OP_BIND
+      when .listen?     then LibUring::OP_LISTEN
+      when .futex_wait? then LibUring::OP_FUTEX_WAIT
+      when .futex_wake? then LibUring::OP_FUTEX_WAKE
       end
+    end
+
+    # Submits *c*, whose result is already known, as a NOP.
+    private def preset(c : Completion) : Nil
+      c.state = State::Active
+      c.multishot = false
+      sqe = next_sqe
+      s = sqe.value
+      s.opcode = LibUring::OP_NOP
+      s.fd = -1
+      s.user_data = c.object_id
+      sqe.value = s
     end
 
     private def link_timeout(c : Completion) : Nil
@@ -651,6 +739,8 @@ module Xev
         s.len = 0_u32
         if c.multishot && c.op.recv? && Backend::Uring.kernel_at_least?(6, 0)
           s.ioprio = LibUring::IORING_RECV_MULTISHOT
+        elsif c.multishot && c.op.read? && supports?(LibUring::OP_READ_MULTISHOT)
+          s.opcode = LibUring::OP_READ_MULTISHOT
         else
           c.multishot = false
         end
@@ -683,7 +773,8 @@ module Xev
     private def fixed_file(sqe : LibUring::Sqe*, op : Op) : Nil
       case op
       when .read?, .pread?, .write?, .pwrite?, .recv?, .send?, .recvmsg?, .sendmsg?,
-           .accept?, .connect?, .poll?, .shutdown?, .fsync?
+           .accept?, .connect?, .poll?, .shutdown?, .fsync?, .readv?, .writev?,
+           .ftruncate?, .fallocate?, .bind?, .listen?
         s = sqe.value
         if slot = @fixed[s.fd]?
           s.fd = slot

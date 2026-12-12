@@ -41,7 +41,8 @@ kernel and resumes the fibers whose operations finished.
   block. On epoll, a socket stays registered from its first wait until it
   is closed, as with the standard library.
 - On io_uring, file reads first try a read that returns at once when the
-  data is in the page cache (``RWF_NOWAIT``); otherwise reads, writes and
+  data is in the page cache (``RWF_NOWAIT``), and writes one that returns at
+  once when a pipe has room or the pages are cached; otherwise reads, writes and
   ``open`` run in the kernel without blocking a thread, and blocking file
   descriptors are waited on directly. On epoll they are plain system calls,
   as with the standard library.

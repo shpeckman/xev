@@ -23,6 +23,11 @@ fd *dir*. ``open`` yields the new fd in ``Result#value``; ``stat`` and
      nil
    end
 
+``ftruncate(c, fd, length)`` sets a file's size;
+``fallocate(c, fd, offset, length, mode)`` reserves or, with a *mode* such as
+``FALLOC_FL_PUNCH_HOLE``, releases its blocks. io_uring runs them natively
+from Linux 6.9 and 5.6.
+
 ``splice(c, fd_in, fd_out, length)`` moves data between fds where one end is
 a pipe; ``sendfile(c, socket, file, length)`` sends part of a file. Both take
 optional offsets and return the bytes moved.

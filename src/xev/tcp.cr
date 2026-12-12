@@ -106,6 +106,12 @@ module Xev
       queue.push(loop, c, Op::Send, @fd, buffer, 0_i64, block)
     end
 
+    # Receives into *buffers* in order.
+    fd_op readv
+
+    # Sends *buffers* in order.
+    fd_op writev
+
     # Waits until the socket reports *events*; `Result#value` holds the
     # `PollEvents` that fired.
     fd_op poll
@@ -113,7 +119,7 @@ module Xev
     # Shuts down *how* of the connection.
     fd_op shutdown, how: :write
 
-    # Closes the socket.
+    # Closes the socket; operations still waiting on it stop first.
     fd_op close
   end
 end

@@ -153,7 +153,7 @@ module Xev
     # Sends *buffer* as one datagram to *address*.
     fd_op write, to: sendmsg, having: buffer
 
-    # Closes the socket.
+    # Closes the socket; operations still waiting on it stop first.
     fd_op close
   end
 end

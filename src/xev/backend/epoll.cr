@@ -172,11 +172,12 @@ module Xev
 
     private def start(loop : Loop, c : Completion) : Nil
       c.state = State::Active
+      return loop.complete(c, c.task_result) if c.failed
       return if @persistent && start_watched(loop, c)
       case c.op
       in .noop?
         loop.complete(c, 0)
-      in .close?, .shutdown?
+      in .close?, .shutdown?, .socket?, .bind?, .listen?, .futex_wake?
         loop.complete(c, c.perform)
       in .timer?
         @timers.insert(c)
@@ -190,15 +191,15 @@ module Xev
         else
           loop.complete(c, -errno.value)
         end
-      in .accept?, .read?, .pread?, .recv?, .recvmsg?, .splice?
+      in .accept?, .read?, .pread?, .recv?, .recvmsg?, .splice?, .readv?
         c.prepare_msg if c.op.recvmsg?
         register(loop, c, LibC::EPOLLIN | LibC::EPOLLRDHUP)
-      in .write?, .pwrite?, .send?, .sendmsg?, .sendfile?
+      in .write?, .pwrite?, .send?, .sendmsg?, .sendfile?, .writev?
         c.prepare_msg if c.op.sendmsg?
         register(loop, c, LibC::EPOLLOUT)
       in .poll?
         register(loop, c, c.flags.to_u32!)
-      in .open?, .stat?, .fsync?, .rename?, .unlink?, .mkdir?, .work?
+      in .open?, .stat?, .fsync?, .rename?, .unlink?, .mkdir?, .work?, .ftruncate?, .fallocate?, .futex_wait?
         schedule(c)
       in .prepare?, .check?, .idle?
         raise "BUG: loop hook reached the backend"

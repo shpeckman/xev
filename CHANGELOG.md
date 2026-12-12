@@ -6,7 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Loop#chain` runs the operations started in its block one after another,
+  canceling the rest when one fails or transfers less than its buffers hold;
+  io_uring links them in the kernel.
+- `Loop#readv` and `Loop#writev` (also on `Runner`, `File`, `TCP` and
+  `UNIX`) read into and write from several buffers at once.
+- `Loop#ftruncate`, `#fallocate`, `#socket`, `#bind`, `#listen`,
+  `#futex_wait` and `#futex_wake`, with `Runner` counterparts; io_uring runs
+  them natively where the kernel has the opcode.
+- `Loop#read` takes `multishot: true` with a `BufferRing` (Linux 6.7).
+- `bench/evloop.cr` measures pipe and TCP round trips through standard
+  library `IO`, on xev with `-Devloop=xev` or on Crystal's event loop
+  without it; `bench/compare.sh` includes it.
+
 ### Changed
+
+- `Loop#close` and the watchers' `close` cancel the operations still waiting
+  on the descriptor before closing it, instead of leaving them active
+  forever.
+- With `-Devloop=xev` on io_uring, writes first try one that completes at
+  once (`RWF_NOWAIT`) and go through the ring only when it would block.
+- A `Completion` takes 232 bytes, up from 216.
 
 - `Runner` operations, `Stream` reads and writes and `Listener` accepts no
   longer allocate; they took 32 bytes per call. `Runner#resolve` and the

@@ -131,10 +131,10 @@ The API reference is at <https://shpeckman.github.io/xev/>.
   needs a Crystal event loop that `Loop#run` does not drive.
 - `-Devloop=xev` needs Crystal 1.22 or later; the rest of the shard works
   from 1.21.
-- Closing an fd does not finish the operations waiting on it, as in libxev:
-  epoll silently drops the registration and io_uring keeps the file open, so
-  the completion stays active and `run(:until_done)` never returns. Cancel
-  pending operations before closing their fd.
+- `Loop#close` and the watchers' `close` cancel the operations still
+  waiting on the fd, but closing it any other way (`LibC.close`, an `IO`)
+  does not finish them, as in libxev: the completion stays active and
+  `run(:until_done)` never returns.
 - Only Linux is supported. libxev's kqueue, IOCP and WASI backends and its C
   API are not ported. Its generic `Stream` (ptys and other fds) is
   `Xev::File`.

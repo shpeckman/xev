@@ -26,6 +26,15 @@ module Xev
     Unlink
     Mkdir
     Work
+    Readv
+    Writev
+    Ftruncate
+    Fallocate
+    Socket
+    Bind
+    Listen
+    FutexWait
+    FutexWake
     Prepare
     Check
     Idle
@@ -33,7 +42,13 @@ module Xev
     # :nodoc:
     # True for operations whose zero result means end of file.
     def reads? : Bool
-      read? || pread? || recv? || recvmsg?
+      read? || pread? || recv? || recvmsg? || readv?
+    end
+
+    # :nodoc:
+    # True for operations on an open descriptor, which closing it cancels.
+    def uses_fd? : Bool
+      !(noop? || close? || timer? || cancel? || work? || socket? || futex_wait? || futex_wake? || fs? || hook?)
     end
 
     # :nodoc:
@@ -222,9 +237,10 @@ module Xev
     FAILED        = 1_u16 << 11
     WIDE_ADDRESS  = 1_u16 << 12
     WATCHED       = 1_u16 << 13
+    HELD          = 1_u16 << 14
 
     # Bits that describe one submission; cleared each time it starts.
-    TRANSIENT = STOPPING | LINKED | OP_DONE | TIMED_OUT | NOTIF_PENDING | POLLING | FAILED | WATCHED
+    TRANSIENT = STOPPING | LINKED | OP_DONE | TIMED_OUT | NOTIF_PENDING | POLLING | FAILED | WATCHED | HELD
 
     # Typed declarations are laid out in order: small fields first, the
     # per-operation union last.
@@ -238,10 +254,12 @@ module Xev
     @buffer : Bytes = Bytes.empty
     @callback : Callback = NOOP
 
-    # Intrusive links: run queue and live list.
+    # Intrusive links: run queue, live list and `Loop#chain`.
     @link : Completion? = nil
     @live_prev : Completion? = nil
     @live_next : Completion? = nil
+    @chain_prev : Completion? = nil
+    @chain_next : Completion? = nil
 
     @data : LibXev::OpData = LibXev::OpData.new
 
@@ -300,14 +318,14 @@ module Xev
     end
 
     protected property fd, buffer, offset, flags, callback, dup_fd, task_result
-    protected property link, live_prev, live_next
+    protected property link, live_prev, live_next, chain_prev, chain_next
     protected setter op, state
 
     protected def timeout_ns : Int64
       @timeout
     end
 
-    {% for bit in %w(queued pooled multishot stopping linked op_done timed_out zerocopy notif_pending ring polling failed watched) %}
+    {% for bit in %w(queued pooled multishot stopping linked op_done timed_out zerocopy notif_pending ring polling failed watched held) %}
       protected def {{bit.id}} : Bool
         @bits & {{bit.upcase.id}} != 0
       end
@@ -433,6 +451,75 @@ module Xev
 
     protected def splice=(splice : LibXev::SpliceData) : LibXev::SpliceData
       @data.splice = splice
+    end
+
+    protected def socket : LibXev::SocketData
+      @data.socket
+    end
+
+    protected def socket=(socket : LibXev::SocketData) : LibXev::SocketData
+      @data.socket = socket
+    end
+
+    protected def futex : UInt32*
+      @data.futex
+    end
+
+    protected def futex=(address : UInt32*) : UInt32*
+      @data.futex = address
+    end
+
+    protected def len : Int64
+      @data.len
+    end
+
+    protected def len=(len : Int64) : Int64
+      @data.len = len
+    end
+
+    # Returns the descriptor closing which cancels this operation, or `-1`:
+    # the socket of a sendfile, else `@fd`.
+    protected def live_fd : Int32
+      return -1 unless @op.uses_fd?
+      @op.sendfile? ? splice.fd_out : @fd
+    end
+
+    # Returns iovec storage for the non-empty *buffers* as bytes, reusing
+    # the previous vectored operation's storage when it is large enough. The
+    # storage is scanned by the GC, so it keeps *buffers* alive.
+    protected def iovecs(buffers : Indexable(Bytes)) : Bytes
+      raise ArgumentError.new("completion is already active") unless @state.dead?
+      count = buffers.count { |b| !b.empty? }
+      return Bytes.empty if count == 0
+      size = count * sizeof(LibC::Iovec)
+      if (@op.readv? || @op.writev?) && @buffer.size >= size
+        iov = @buffer.to_unsafe.as(LibC::Iovec*)
+      else
+        iov = Pointer(LibC::Iovec).malloc(count)
+      end
+      i = 0
+      buffers.each do |b|
+        next if b.empty?
+        iov[i] = LibC::Iovec.new(iov_base: b.to_unsafe.as(Void*), iov_len: b.size)
+        i += 1
+      end
+      Bytes.new(iov.as(UInt8*), size)
+    end
+
+    protected def iovec_ptr : LibC::Iovec*
+      @buffer.to_unsafe.as(LibC::Iovec*)
+    end
+
+    protected def iovec_count : Int32
+      @buffer.size // sizeof(LibC::Iovec)
+    end
+
+    # Returns the byte count a vectored operation asks for.
+    protected def iovec_total : Int64
+      iov = iovec_ptr
+      total = 0_i64
+      iovec_count.times { |i| total += iov[i].iov_len }
+      total
     end
 
     protected def buffer_ring : BufferRing?
@@ -588,6 +675,21 @@ module Xev
               LibC.syscall(LibXev::SYS_MKDIRAT, fd, f.path, f.mode).to_i64
             when .work?
               return task.call
+            when .readv?     then LibXev.preadv2(fd, iovec_ptr, iovec_count, @offset, 0).to_i64
+            when .writev?    then LibXev.pwritev2(fd, iovec_ptr, iovec_count, @offset, 0).to_i64
+            when .ftruncate? then LibC.ftruncate(fd, @offset).to_i64
+            when .fallocate? then LibXev.fallocate(fd, @flags, @offset, @data.len).to_i64
+            when .socket?
+              sock = socket
+              LibC.socket(sock.family, sock.type | LibC::SOCK_CLOEXEC | LibC::SOCK_NONBLOCK, sock.protocol).to_i64
+            when .bind?   then LibC.bind(fd, addr_ptr, addrlen).to_i64
+            when .listen? then LibC.listen(fd, @flags).to_i64
+            when .futex_wait?
+              ts = LibC::Timespec.new(tv_sec: @timeout // 1_000_000_000, tv_nsec: @timeout % 1_000_000_000)
+              LibC.syscall(LibXev::SYS_FUTEX, futex, LibXev::FUTEX_WAIT_PRIVATE, @offset.to_u32!,
+                @timeout > 0 ? pointerof(ts) : Pointer(LibC::Timespec).null).to_i64
+            when .futex_wake?
+              LibC.syscall(LibXev::SYS_FUTEX, futex, LibXev::FUTEX_WAKE_PRIVATE, @offset.to_i32!).to_i64
             else 0_i64
             end
       ret < 0 ? -Errno.value.value : ret.clamp(0_i64, Int32::MAX.to_i64).to_i32

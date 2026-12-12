@@ -21,6 +21,11 @@ lib LibXev
   SYS_UNLINKAT  = 263
   SYS_RENAMEAT2 = 316
   SYS_STATX     = 332
+  SYS_FUTEX     = 202
+
+  FUTEX_WAIT_PRIVATE =   128
+  FUTEX_WAKE_PRIVATE =   129
+  MSG_WAITALL        = 0x100
 
   AT_FDCWD            =       -100
   AT_SYMLINK_NOFOLLOW =      0x100
@@ -179,6 +184,13 @@ lib LibXev
     closure : Void*
   end
 
+  # `Socket`: the arguments of `socket(2)`.
+  struct SocketData
+    family : Int32
+    type : Int32
+    protocol : Int32
+  end
+
   union OpData
     sock : SockData
     msg : MsgData
@@ -187,7 +199,10 @@ lib LibXev
     splice : SpliceData
     ring : RingData
     work : WorkData
+    socket : SocketData
     target : Void*
+    futex : UInt32*
+    len : Int64
   end
 
   struct Pollfd
@@ -197,6 +212,8 @@ lib LibXev
   end
 
   fun preadv2(fd : LibC::Int, iov : LibC::Iovec*, iovcnt : LibC::Int, offset : LibC::OffT, flags : LibC::Int) : LibC::SSizeT
+  fun fallocate(fd : LibC::Int, mode : LibC::Int, offset : LibC::OffT, len : LibC::OffT) : LibC::Int
+  fun pwritev2(fd : LibC::Int, iov : LibC::Iovec*, iovcnt : LibC::Int, offset : LibC::OffT, flags : LibC::Int) : LibC::SSizeT
   fun poll(fds : Pollfd*, nfds : LibC::ULong, timeout : LibC::Int) : LibC::Int
   fun inotify_init1(flags : LibC::Int) : LibC::Int
   fun inotify_add_watch(fd : LibC::Int, path : LibC::Char*, mask : UInt32) : LibC::Int

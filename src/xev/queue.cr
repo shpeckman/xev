@@ -37,21 +37,56 @@ module Xev
   end
 
   # :nodoc:
-  # Intrusive doubly linked list holding every queued or active completion,
+  # Intrusive doubly linked lists holding every queued or active completion,
   # which keeps them reachable by the GC while only the kernel references
-  # them.
-  struct LiveList
-    @head : Completion? = nil
+  # them. Operations on a descriptor are listed per descriptor, so closing
+  # it finds them without a scan.
+  struct LiveSet
+    @other : Completion? = nil
+    # Heads of the per-descriptor lists, indexed by descriptor. A raw
+    # buffer rather than an `Array`: the array's bounds checks and growth
+    # loop cost the runner benchmark about 10% under eight fibers.
+    @heads = Pointer(Completion?).null
+    @capacity = 0
 
     def add(c : Completion) : Nil
+      key = c.live_fd
       c.live_prev = nil
-      c.live_next = @head
-      @head.try &.live_prev = c
-      @head = c
+      if key < 0
+        c.live_next = @other
+        @other.try &.live_prev = c
+        @other = c
+      else
+        grow(key) if key >= @capacity
+        head = @heads[key]
+        c.live_next = head
+        head.try &.live_prev = c
+        @heads[key] = c
+      end
     end
 
+    @[NoInline]
+    private def grow(key : Int32) : Nil
+      capacity = Math.max(64, Math.pw2ceil(key + 1))
+      heads = Pointer(Completion?).malloc(capacity)
+      heads.copy_from(@heads, @capacity)
+      @heads = heads
+      @capacity = capacity
+    end
+
+    # Yields every completion; *block* may remove the yielded one.
     def each(& : Completion ->) : Nil
-      node = @head
+      walk(@other) { |c| yield c }
+      @capacity.times { |i| walk(@heads[i]) { |c| yield c } }
+    end
+
+    # Yields the completions listed under *fd*; *block* may remove the
+    # yielded one.
+    def each_on(fd : Int32, & : Completion ->) : Nil
+      walk(@heads[fd]) { |c| yield c } if 0 <= fd < @capacity
+    end
+
+    private def walk(node : Completion?, &) : Nil
       while c = node
         node = c.live_next
         yield c
@@ -63,10 +98,15 @@ module Xev
       succ = c.live_next
       if prev
         prev.live_next = succ
-      elsif @head.same?(c)
-        @head = succ
       else
-        return
+        key = c.live_fd
+        if key < 0
+          return unless @other.same?(c)
+          @other = succ
+        else
+          return unless key < @capacity && @heads[key].same?(c)
+          @heads[key] = succ
+        end
       end
       succ.try &.live_prev = prev
       c.live_prev = nil

@@ -34,7 +34,9 @@ require "http/client"
       end
       spawn do
         buffer = Bytes.new(1)
-        loop { reader.read_fully(buffer); channel.send(1) }
+        while reader.read(buffer) > 0
+          channel.send(1)
+        end
       end
       # Alternates a sender the event loop never waits for with one woken
       # through the pipe, so timers are dropped both before and after they
