@@ -8,3 +8,4 @@
 *.dwarf
 /.zig-cache/
 /AGENTS.md
+/.pi/
