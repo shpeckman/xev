@@ -12,6 +12,8 @@ All notable changes to this project are documented here. The format follows
   next operation instead of sleeping, cutting a lone fiber's overhead per
   operation from about 4 µs to about 1 µs on io_uring.
 - `bench/runner.cr` takes the spin in microseconds as a fourth argument.
+- `bench/compare.sh` compares the benchmarks of two checkouts and fails on a
+  slowdown; CI runs it against `main`.
 
 ### Changed
 

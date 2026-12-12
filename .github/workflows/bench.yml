@@ -1,0 +1,26 @@
+name: Benchmarks
+
+on:
+  pull_request:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Ref to compare against
+        default: main
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: head
+      - uses: actions/checkout@v7
+        with:
+          path: base
+          ref: ${{ github.base_ref || inputs.base || 'main' }}
+      - uses: crystal-lang/install-crystal@v1
+      - name: Compare with the base
+        run: head/bench/compare.sh base head 5

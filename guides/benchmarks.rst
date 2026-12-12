@@ -58,3 +58,23 @@ Benchmark                          io_uring         epoll
 timers), so a regression there shows as a larger ``init`` time or a
 ``behind schedule`` above a few milliseconds rather than as a longer
 dispatch.
+
+Regression check
+----------------
+
+``bench/compare.sh BASE HEAD [RUNS]`` builds the benchmarks of two checkouts,
+runs them alternately on both backends and compares the medians, so both
+checkouts see the same machine load and absolute numbers do not matter. It
+prints a Markdown table and exits with 1 when a metric got slower by more than
+``XEV_BENCH_THRESHOLD`` percent (20 by default); ``XEV_BENCH_BACKENDS`` picks
+the backends. ``million_timers`` and ``udp_pummel`` are left out, being
+bound by their schedule and by kernel drops.
+
+.. code-block:: sh
+
+   git worktree add /tmp/xev-main main
+   bench/compare.sh /tmp/xev-main . 5
+
+The ``Benchmarks`` workflow runs it for pull requests and pushes to ``dev``
+against ``main`` (or the pull request's base), and on demand against any
+ref; the table lands in the run's summary.
