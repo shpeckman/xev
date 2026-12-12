@@ -83,7 +83,7 @@ module Xev
         if fd = accept_direct
           return Stream.new(@runner, fd, sync: true)
         end
-        result = @runner.await(@group) { |l, c, cb| l.accept(c, @fd, &cb) }
+        result = @runner.await(@group, pointerof(@fd)) { |l, c, cb, a| l.accept(c, a.value, &cb) }
         return Stream.new(@runner, result.raw, sync: true) if result.ok?
         return if closed?
         case Errno.new(-result.raw)

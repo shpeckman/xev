@@ -19,6 +19,10 @@ module Xev
   class Runner
     include Ops
 
+    # Starts an operation on the loop thread from the arguments its last
+    # argument points to; see `#await`.
+    private alias Start = Proc(Loop, Completion, Callback, Void*, Nil)
+
     @loop : Loop
     @async = Async.new
     @wake = Completion.new
@@ -115,28 +119,22 @@ module Xev
     # Receives a datagram into *buffer* and returns the result with the
     # sender's address; see `Loop#recvmsg`.
     def recvmsg(fd : Int32, buffer : Bytes, flags : Int32 = 0) : {Result, ::Socket::IPAddress?}
-      address = nil
-      result = await do |l, c, cb|
-        l.recvmsg(c, fd, buffer, flags) do |loop, comp, r|
-          address = comp.address
-          cb.call(loop, comp, r)
-        end
-      end
-      {result, address}
+      args = {fd, buffer, flags}
+      request, outcome = submit(nil, pointerof(args)) { |l, c, cb, a| l.recvmsg(c, *a.value, &cb) }
+      address = request.completion.address if outcome.is_a?(Result)
+      {release(request, outcome), address}
     end
 
     # Like `#recvmsg`, but also returns Unix socket peers; see
     # `Completion#socket_address`.
     def recv_from(fd : Int32, buffer : Bytes, flags : Int32 = 0, timeout : Time::Span? = nil) : {Result, ::Socket::Address?}
-      address = nil
-      result = await do |l, c, cb|
+      args = {fd, buffer, flags, timeout}
+      request, outcome = submit(nil, pointerof(args)) do |l, c, cb, a|
         c.wide_address = true
-        l.recvmsg(c, fd, buffer, flags, timeout) do |loop, comp, r|
-          address = comp.socket_address
-          cb.call(loop, comp, r)
-        end
+        l.recvmsg(c, *a.value, &cb)
       end
-      {result, address}
+      address = request.completion.socket_address if outcome.is_a?(Result)
+      {release(request, outcome), address}
     end
 
     # Receives with the caller-owned *message*; see `Loop#recvmsg`.
@@ -192,32 +190,23 @@ module Xev
     # Returns the metadata of *path*, or `nil` with the failed result; see
     # `Loop#stat`.
     def stat(path : String, follow_symlinks : Bool = true, dir : Int32 = LibXev::AT_FDCWD) : {Result, Stat?}
-      stat = nil
-      result = await do |l, c, cb|
-        l.stat(c, path, follow_symlinks, dir) do |loop, comp, r|
-          stat = comp.stat
-          cb.call(loop, comp, r)
-        end
-      end
-      {result, stat}
+      args = {path, follow_symlinks, dir}
+      request, outcome = submit(nil, pointerof(args)) { |l, c, cb, a| l.stat(c, *a.value, &cb) }
+      stat = request.completion.stat if outcome.is_a?(Result)
+      {release(request, outcome), stat}
     end
 
     # Returns the metadata of open *fd*; see `Loop#fstat`.
     def fstat(fd : Int32) : {Result, Stat?}
-      stat = nil
-      result = await do |l, c, cb|
-        l.fstat(c, fd) do |loop, comp, r|
-          stat = comp.stat
-          cb.call(loop, comp, r)
-        end
-      end
-      {result, stat}
+      request, outcome = submit(nil, pointerof(fd)) { |l, c, cb, a| l.fstat(c, a.value, &cb) }
+      stat = request.completion.stat if outcome.is_a?(Result)
+      {release(request, outcome), stat}
     end
 
     # Runs *task* on the loop's thread pool and returns its result as the
     # result's value; negative values are `-errno`. See `Loop#work`.
     def work(&task : -> Int32) : Result
-      await { |l, c, cb| l.work(c, task, &cb) }
+      await(nil, pointerof(task)) { |l, c, cb, a| l.work(c, a.value, &cb) }
     end
 
     # Resolves *host*; see `DNS.resolve`. Raises `Socket::Addrinfo::Error`
@@ -227,7 +216,8 @@ module Xev
                 type : ::Socket::Type = ::Socket::Type::STREAM,
                 protocol : ::Socket::Protocol = ::Socket::Protocol::IP) : Array(::Socket::Addrinfo)
       value = nil
-      await do |l, c, cb|
+      # Captures *value*, so a lookup allocates its closure.
+      await(nil, Pointer(Void).null) do |l, c, cb, _|
         DNS.resolve(l, c, host, service, family, type, protocol) do |loop, comp, v|
           value = v
           cb.call(loop, comp, Result.new(Op::Work, 0))
@@ -242,7 +232,7 @@ module Xev
 
     # Waits for *async*'s next `Async#notify`.
     def wait(async : Async) : Result
-      await { |l, c, cb| async.wait(l, c, &cb) }
+      await(nil, pointerof(async)) { |l, c, cb, a| a.value.wait(l, c, &cb) }
     end
 
     # Waits until *process* exits and returns its status. Raises `Error`
@@ -265,7 +255,8 @@ module Xev
     # Waits on a watcher whose callback yields a value or an `Error`.
     private def watch(watcher)
       value = nil
-      await do |l, c, cb|
+      # Captures *value*, so a wait allocates its closure.
+      await(nil, Pointer(Void).null) do |l, c, cb, _|
         watcher.wait(l, c) do |loop, comp, v|
           value = v
           cb.call(loop, comp, Result.new(Op::Noop, 0))
@@ -297,10 +288,16 @@ module Xev
       future
     end
 
-    # Like `#await`, for an operation of *group*: fails with `ECANCELED`
-    # without starting once the group is closed.
-    protected def await(group : Group, &op : Loop, Completion, Callback ->) : Result
-      await(op, group)
+    # Runs the operation *start* begins with *args* on the loop thread and
+    # suspends until its callback ran. With a *group*, fails with
+    # `ECANCELED` without starting once the group is closed.
+    #
+    # *args* points to the calling fiber's stack, which outlives the operation
+    # since the fiber waits for it. A *start* block that captures nothing, but
+    # reads its arguments through *args*, keeps the operation allocation-free.
+    protected def await(group : Group?, args : T*, &start : Loop, Completion, Callback, T* ->) : Result forall T
+      request, outcome = submit(group, args, &start)
+      release(request, outcome)
     end
 
     # Closes *group* and cancels its operations in flight. Operations of the
@@ -323,29 +320,36 @@ module Xev
     # Idle requests kept beyond this many are left to the garbage collector.
     private MAX_IDLE = 1024
 
-    # Hands *op* to the loop thread and suspends until its callback runs.
-    private def await(&op : Loop, Completion, Callback ->) : Result
-      await(op, nil)
-    end
-
-    private def await(op : Proc(Loop, Completion, Callback, Nil), group : Group?) : Result
+    # Hands the operation of `#await` to the loop thread and suspends until
+    # its callback ran. Returns the request, whose completion the caller may
+    # read until `#release`, and the outcome.
+    private def submit(group : Group?, args : T*, &start : Loop, Completion, Callback, T* ->) : {Request, Result | Exception} forall T
+      # Erases T: a pointer argument passes the same way whatever it points to.
+      op = Start.new(start.pointer, start.closure_data)
       request = @mutex.synchronize do
         raise RuntimeError.new("Runner is closed") if @closed
         r = @idle.pop? || Request.new(self)
         r.fiber = Fiber.current
         r.op = op
+        r.args = args.as(Void*)
         r.group = group
         enqueue(r)
         r
       end
-      result = request.done.receive
+      {request, request.done.receive}
+    end
+
+    # Pools *request* and returns *outcome*, raising it when it is an
+    # exception.
+    private def release(request : Request, outcome : Result | Exception) : Result
       request.op = nil
+      request.args = Pointer(Void).null
       request.group = nil
       c = request.completion
       c.buffer = Bytes.empty unless c.op.stat?
       @mutex.synchronize { @idle << request if @idle.size < MAX_IDLE }
-      raise result if result.is_a?(Exception)
-      result
+      raise outcome if outcome.is_a?(Exception)
+      outcome
     end
 
     # Runs on the loop thread: starts the operation of *request*.
@@ -359,7 +363,7 @@ module Xev
       end
       @inflight[request.fiber] = c
       group.ops << c if group
-      request.op.not_nil!.call(l, c, request.callback)
+      request.op.not_nil!.call(l, c, request.callback, request.args)
     rescue ex
       @inflight.delete(request.fiber) if @inflight[request.fiber]?.same?(c)
       group.ops.delete(c) if group && c

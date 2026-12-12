@@ -10,7 +10,9 @@ module Xev
   # - `fd_op` defines a watcher method from a `Loop` operation, with the
   #   watcher's `@fd` in place of the `fd` argument.
   # - `await_op` defines a `Runner` method from a `Loop` operation that
-  #   suspends the fiber and returns the `Result`.
+  #   suspends the fiber and returns the `Result`. Its arguments go to the
+  #   loop thread through a pointer to a named tuple on the fiber's stack,
+  #   so the operation allocates no closure.
   #
   # The doc comment above an `fd_op` or `await_op` line documents the
   # generated methods. *having* selects the `Loop` overloads with an
@@ -48,8 +50,12 @@ module Xev
     macro await_op(name, having = nil, skip = [] of Nil)
       {% skipped = skip.map(&.id.stringify) %}
       {% for m in ::Xev::Loop.methods.select { |op| op.name == name.id && op.block_arg && op.args.any? { |a| a.name.stringify == "c" } && (having.nil? || op.args.any? { |a| a.name == having.id }) } %}
-        def {{name.id}}({{m.args.reject { |a| a.name.stringify == "c" || skipped.includes?(a.name.stringify) }.splat}}) : Result
-          await { |xev_loop, xev_c, xev_cb| xev_loop.{{name.id}}({{m.args.map { |a| a.name.stringify == "c" ? "xev_c".id : (skipped.includes?(a.name.stringify) ? a.default_value : a.internal_name) }.splat}}, &xev_cb) }
+        {% kept = m.args.reject { |a| a.name.stringify == "c" || skipped.includes?(a.name.stringify) } %}
+        def {{name.id}}({{kept.splat}}) : Result
+          xev_args = { {{kept.map { |a| "#{a.internal_name}: #{a.internal_name}".id }.splat}} }
+          await(nil, pointerof(xev_args)) do |xev_loop, xev_c, xev_cb, xev_a|
+            xev_loop.{{name.id}}({{m.args.map { |a| a.name.stringify == "c" ? "xev_c".id : (skipped.includes?(a.name.stringify) ? a.default_value : "xev_a.value[:#{a.internal_name}]".id) }.splat}}, &xev_cb)
+          end
         end
       {% end %}
     end

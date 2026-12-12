@@ -183,7 +183,8 @@ module Xev
         errno = Errno.value
         fail(Result.new(Op::Noop, -errno.value), "read", "Read timed out") unless errno.eagain? || errno.eintr?
       end
-      result = @runner.await(@group) { |l, c, cb| l.read(c, @fd, slice, @read_timeout, &cb) }
+      args = {@fd, slice, @read_timeout}
+      result = @runner.await(@group, pointerof(args)) { |l, c, cb, a| l.read(c, *a.value, &cb) }
       return result.raw if result.raw >= 0
       fail(result, "read", "Read timed out")
     end
@@ -202,7 +203,8 @@ module Xev
           fail(Result.new(Op::Noop, -errno.value), "write", "Write timed out") unless errno.eagain? || errno.eintr?
         end
         unless written
-          result = @runner.await(@group) { |l, c, cb| l.write(c, @fd, slice, @write_timeout, &cb) }
+          args = {@fd, slice, @write_timeout}
+          result = @runner.await(@group, pointerof(args)) { |l, c, cb, a| l.write(c, *a.value, &cb) }
           fail(result, "write", "Write timed out") if result.raw < 0
           written = result.raw
         end
@@ -254,7 +256,8 @@ module Xev
 
     private def shutdown(how : Shutdown) : Nil
       check_open
-      result = @runner.await(@group) { |l, c, cb| l.shutdown(c, @fd, how, &cb) }
+      args = {@fd, how}
+      result = @runner.await(@group, pointerof(args)) { |l, c, cb, a| l.shutdown(c, *a.value, &cb) }
       fail(result, "shutdown", "Shutdown timed out") unless result.ok?
     end
 

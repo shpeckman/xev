@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `Runner` operations, `Stream` reads and writes and `Listener` accepts no
+  longer allocate; they took 32 bytes per call. `Runner#resolve` and the
+  watcher waits still allocate one closure.
+
+### Fixed
+
+- With `-Devloop=xev`, reads, writes and `sleep` no longer allocate 16 bytes
+  per wait, matching Crystal's own event loop.
+
 ## [1.3.0] - 2026-12-12
 
 ### Added

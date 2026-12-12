@@ -162,7 +162,13 @@
         end
 
         def callback : Callback
-          @callback ||= Callback.new do |_, _, result|
+          @callback ||= new_callback
+        end
+
+        # Apart from `#callback`: a method holding a closure allocates its
+        # context on every call, even when the memo makes it unused.
+        private def new_callback : Callback
+          Callback.new do |_, _, result|
             @owner.complete(self, result)
             nil
           end

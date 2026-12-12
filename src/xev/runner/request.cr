@@ -2,13 +2,16 @@ module Xev
   class Runner
     # One `#await` call: the completion, the channel the fiber waits on and
     # the callback that fills it. Reused by later calls once the fiber has
-    # its result, so an operation allocates nothing beyond its own block.
+    # its result, so an operation whose start block captures nothing
+    # allocates nothing.
     private class Request
       getter completion = Completion.new
       getter done = Channel(Result | Exception).new(1)
       getter callback : Callback = NOOP
       property fiber : Fiber = Fiber.current
-      property op : Proc(Loop, Completion, Callback, Nil)? = nil
+      property op : Start? = nil
+      # The arguments *op* reads, on the waiting fiber's stack.
+      property args : Void* = Pointer(Void).null
       property group : Group? = nil
 
       private NOOP = Callback.new { nil.as(Action?) }
